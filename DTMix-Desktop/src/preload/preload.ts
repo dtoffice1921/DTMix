@@ -4,6 +4,10 @@ import type {
   ExamExportInfo,
   ImportedQuestionDraft,
   MixedVariant,
+  ReleaseAsset,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateInstallResult,
   WordImportResult,
 } from "../core/types";
 
@@ -39,6 +43,15 @@ export interface DtmixAPI {
   }): Promise<ExportPackageResponse>;
   openPath(targetPath: string): Promise<string>;
   showItemInFolder(targetPath: string): Promise<void>;
+  openExternalUrl(url: string): Promise<void>;
+  getAppVersion(): Promise<string>;
+  checkForUpdates(): Promise<UpdateCheckResult>;
+  installUpdate(params: {
+    asset: ReleaseAsset;
+    saveOnly?: boolean;
+  }): Promise<UpdateInstallResult>;
+  onUpdateProgress(callback: (progress: UpdateDownloadProgress) => void): () => void;
+  onTriggerCheckUpdate(callback: () => void): () => void;
   getPathForFile(file: File): string | null;
   getInitialDocxPath(): Promise<string | null>;
   onOpenDocxPath(callback: (filePath: string) => void): () => void;
@@ -59,6 +72,29 @@ const api: DtmixAPI = {
   openPath: (targetPath) => ipcRenderer.invoke("dtmix:open-path", targetPath),
   showItemInFolder: (targetPath) =>
     ipcRenderer.invoke("dtmix:show-in-folder", targetPath),
+  openExternalUrl: (url) => ipcRenderer.invoke("dtmix:open-external", url),
+  getAppVersion: () => ipcRenderer.invoke("dtmix:get-app-version"),
+  checkForUpdates: () => ipcRenderer.invoke("dtmix:check-updates"),
+  installUpdate: (params) => ipcRenderer.invoke("dtmix:install-update", params),
+  onUpdateProgress: (callback) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      progress: UpdateDownloadProgress
+    ) => {
+      callback(progress);
+    };
+    ipcRenderer.on("dtmix:update-progress", listener);
+    return () => {
+      ipcRenderer.removeListener("dtmix:update-progress", listener);
+    };
+  },
+  onTriggerCheckUpdate: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on("dtmix:trigger-check-update", listener);
+    return () => {
+      ipcRenderer.removeListener("dtmix:trigger-check-update", listener);
+    };
+  },
   getPathForFile: (file) => {
     try {
       const resolved = webUtils.getPathForFile(file);

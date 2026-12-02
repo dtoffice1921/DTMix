@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, shell } from "electron";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import JSZip from "jszip";
@@ -8,7 +9,11 @@ import type {
   ExamExportInfo,
   ImportedQuestionDraft,
   MixedVariant,
+  ReleaseAsset,
+  UpdateDownloadProgress,
+  UpdateInstallResult,
 } from "../core/types";
+import { checkForUpdates, downloadFileWithProgress } from "../core/updateService";
 import {
   extractMultipleChoiceOptions,
   hasMultipleQuestions,
@@ -80,6 +85,14 @@ function buildApplicationMenu(): void {
             label: "DTMix",
             submenu: [
               { role: "about" as const, label: "Giới thiệu DTMix" },
+              {
+                label: "Kiểm tra cập nhật...",
+                click: () => {
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send("dtmix:trigger-check-update");
+                  }
+                },
+              },
               { type: "separator" as const },
               { role: "hide" as const, label: "Ẩn DTMix" },
               { role: "hideOthers" as const, label: "Ẩn các cửa sổ khác" },
@@ -99,6 +112,15 @@ function buildApplicationMenu(): void {
           click: () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send("dtmix:trigger-open");
+            }
+          },
+        },
+        { type: "separator" },
+        {
+          label: "Kiểm tra cập nhật...",
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send("dtmix:trigger-check-update");
             }
           },
         },
@@ -278,6 +300,252 @@ function registerIpcHandlers(): void {
   ipcMain.handle("dtmix:show-in-folder", async (_event, targetPath: string) => {
     shell.showItemInFolder(targetPath);
   });
+
+  ipcMain.handle("dtmix:open-external", async (_event, rawUrl: string) => {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") {
+      throw new Error("Chỉ cho phép mở liên kết HTTPS an toàn.");
+    }
+    await shell.openExternal(parsed.toString());
+  });
+
+  ipcMain.handle("dtmix:get-app-version", () => {
+    return app.getVersion();
+  });
+
+  const electronFetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+    net.fetch(input as string, init as Parameters<typeof net.fetch>[1])) as unknown as typeof fetch;
+
+  ipcMain.handle("dtmix:check-updates", async () => {
+    return checkForUpdates({
+      currentVersion: app.getVersion(),
+      isPortableWin: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
+      fetchImpl: electronFetch,
+    });
+  });
+
+  ipcMain.handle(
+    "dtmix:install-update",
+    async (
+      _event,
+      params: { asset: ReleaseAsset; saveOnly?: boolean }
+    ): Promise<UpdateInstallResult> => {
+      const { asset, saveOnly } = params;
+      const parsedUrl = new URL(asset.downloadUrl);
+      const allowedHosts = new Set([
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+      ]);
+      if (parsedUrl.protocol !== "https:" || !allowedHosts.has(parsedUrl.hostname)) {
+        throw new Error("Nguồn tải bản cập nhật không hợp lệ.");
+      }
+
+      const safeFileName = path.basename(asset.name || "DTMix-Update");
+      const sendProgress = (payload: UpdateDownloadProgress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("dtmix:update-progress", payload);
+        }
+      };
+
+      const targetDir = saveOnly
+        ? app.getPath("downloads")
+        : path.join(app.getPath("temp"), "dtmix-updates");
+      const downloadedPath = path.join(targetDir, safeFileName);
+
+      sendProgress({
+        stage: "downloading",
+        receivedBytes: 0,
+        totalBytes: asset.size || 0,
+        percent: 0,
+        message: `Đang tải ${safeFileName}...`,
+      });
+
+      await downloadFileWithProgress({
+        url: parsedUrl.toString(),
+        destinationPath: downloadedPath,
+        expectedSize: asset.size,
+        fetchImpl: electronFetch,
+        onProgress: (prog) => {
+          sendProgress({
+            stage: "downloading",
+            receivedBytes: prog.receivedBytes,
+            totalBytes: prog.totalBytes,
+            percent: prog.percent,
+            message: `Đang tải ${safeFileName} (${prog.percent}%)...`,
+          });
+        },
+      });
+
+      if (saveOnly) {
+        shell.showItemInFolder(downloadedPath);
+        sendProgress({
+          stage: "completed",
+          receivedBytes: asset.size || 1,
+          totalBytes: asset.size || 1,
+          percent: 100,
+          message: "Đã tải tệp về thư mục Downloads.",
+        });
+        return {
+          mode: "downloaded",
+          filePath: downloadedPath,
+          message: `Đã tải ${safeFileName} về thư mục Downloads.`,
+        };
+      }
+
+      sendProgress({
+        stage: "installing",
+        receivedBytes: asset.size || 1,
+        totalBytes: asset.size || 1,
+        percent: 100,
+        message: "Đang chuẩn bị cài đặt phiên bản mới...",
+      });
+
+      if (process.platform === "win32") {
+        const portableTarget = process.env.PORTABLE_EXECUTABLE_FILE;
+        const isSetupExe = /(?:setup|installer)/i.test(safeFileName);
+
+        if (portableTarget && !isSetupExe) {
+          const batchPath = path.join(targetDir, "apply-portable-update.cmd");
+          const batchScript = [
+            "@echo off",
+            "ping 127.0.0.1 -n 3 > nul",
+            'move /y "%DTMIX_SRC%" "%DTMIX_DST%" > nul 2>&1',
+            "if errorlevel 1 (",
+            '  start "" "%DTMIX_SRC%"',
+            ") else (",
+            '  start "" "%DTMIX_DST%"',
+            ")",
+            'del "%~f0" > nul 2>&1',
+          ].join("\r\n");
+          await fs.promises.writeFile(batchPath, batchScript, "utf8");
+          const child = spawn("cmd.exe", ["/c", batchPath], {
+            detached: true,
+            stdio: "ignore",
+            env: {
+              ...process.env,
+              DTMIX_SRC: downloadedPath,
+              DTMIX_DST: portableTarget,
+            },
+          });
+          child.unref();
+          setTimeout(() => app.quit(), 400);
+          return {
+            mode: "installing",
+            filePath: downloadedPath,
+            message: "Đang cập nhật bản Portable và khởi động lại DTMix...",
+          };
+        }
+
+        const child = spawn(downloadedPath, [], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+        setTimeout(() => app.quit(), 400);
+        return {
+          mode: "installing",
+          filePath: downloadedPath,
+          message: "Đang mở trình cài đặt DTMix phiên bản mới...",
+        };
+      }
+
+      if (process.platform === "darwin") {
+        const extractDir = path.join(targetDir, "extracted");
+        await fs.promises.rm(extractDir, { recursive: true, force: true });
+        await fs.promises.mkdir(extractDir, { recursive: true });
+        if (/\.zip$/i.test(downloadedPath)) {
+          execFileSync("/usr/bin/ditto", ["-x", "-k", downloadedPath, extractDir]);
+        }
+
+        const extractedEntries = await fs.promises.readdir(extractDir);
+        const appName = extractedEntries.find((e) => /\.app$/i.test(e));
+        const extractedAppPath = appName ? path.join(extractDir, appName) : null;
+
+        if (extractedAppPath) {
+          try {
+            execFileSync("/usr/bin/xattr", ["-dr", "com.apple.quarantine", extractedAppPath]);
+          } catch {
+            // Quarantine attribute may not exist
+          }
+        }
+
+        const currentAppPath = app.isPackaged
+          ? path.resolve(process.execPath, "../../..")
+          : null;
+        const canReplaceInPlace =
+          Boolean(
+            extractedAppPath &&
+              currentAppPath &&
+              currentAppPath.endsWith(".app") &&
+              !currentAppPath.startsWith("/Volumes/") &&
+              !currentAppPath.includes("AppTranslocation")
+          ) &&
+          (() => {
+            try {
+              fs.accessSync(path.dirname(currentAppPath!), fs.constants.W_OK);
+              return true;
+            } catch {
+              return false;
+            }
+          })();
+
+        if (canReplaceInPlace && extractedAppPath && currentAppPath) {
+          const scriptPath = path.join(targetDir, "apply-mac-update.sh");
+          const shellScript = [
+            "#!/bin/sh",
+            'TRIES=0',
+            'while kill -0 "$DTMIX_PID" 2>/dev/null && [ "$TRIES" -lt 30 ]; do',
+            "  sleep 0.5",
+            "  TRIES=$((TRIES + 1))",
+            "done",
+            'rm -rf "$DTMIX_DST"',
+            'mv "$DTMIX_SRC" "$DTMIX_DST"',
+            '/usr/bin/xattr -dr com.apple.quarantine "$DTMIX_DST" 2>/dev/null || true',
+            '/usr/bin/open -n "$DTMIX_DST"',
+            'rm -f "$0"',
+          ].join("\n");
+          await fs.promises.writeFile(scriptPath, shellScript, { mode: 0o755 });
+          const child = spawn("/bin/sh", [scriptPath], {
+            detached: true,
+            stdio: "ignore",
+            env: {
+              ...process.env,
+              DTMIX_PID: String(process.pid),
+              DTMIX_SRC: extractedAppPath,
+              DTMIX_DST: currentAppPath,
+            },
+          });
+          child.unref();
+          setTimeout(() => app.quit(), 400);
+          return {
+            mode: "installing",
+            filePath: currentAppPath,
+            message: "Đang thay thế ứng dụng bằng phiên bản mới và mở lại DTMix...",
+          };
+        }
+
+        // Dev mode or read-only location: copy to Downloads and reveal in Finder
+        const downloadsCopy = path.join(app.getPath("downloads"), safeFileName);
+        if (downloadedPath !== downloadsCopy) {
+          await fs.promises.copyFile(downloadedPath, downloadsCopy);
+        }
+        shell.showItemInFolder(downloadsCopy);
+        return {
+          mode: "downloaded",
+          filePath: downloadsCopy,
+          message: `Đã tải ${safeFileName} về thư mục Downloads. Giải nén và kéo vào Applications để cập nhật.`,
+        };
+      }
+
+      shell.showItemInFolder(downloadedPath);
+      return {
+        mode: "downloaded",
+        filePath: downloadedPath,
+        message: `Đã tải ${safeFileName}.`,
+      };
+    }
+  );
 }
 
 const gotLock = app.requestSingleInstanceLock();

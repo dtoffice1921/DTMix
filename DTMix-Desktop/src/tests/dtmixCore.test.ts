@@ -11,7 +11,18 @@ import {
   exportPackageWithReport,
   exportTemplateDocxWithReport,
 } from "../core/mixerExportService";
-import { getDraftWarning, type ImportedQuestionDraft } from "../core/types";
+import {
+  getDraftWarning,
+  type ImportedQuestionDraft,
+  type ReleaseAsset,
+} from "../core/types";
+import {
+  checkForUpdates,
+  compareSemVer,
+  downloadFileWithProgress,
+  isNewerVersion,
+  selectBestAssetForPlatform,
+} from "../core/updateService";
 import {
   hasMultipleQuestions,
   parseDocxBuffer,
@@ -490,6 +501,98 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
     assert.ok(docXml.includes("MÔN: Vật lí"));
     assert.ok(docXml.includes("60 phút"));
     assert.ok(docXml.includes("Bài toán thực tế tham khảo"));
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("updateService compares SemVer, selects platform assets, checks updates, and streams downloads", async () => {
+  assert.equal(compareSemVer("v2.0.1", "2.0.0") > 0, true);
+  assert.equal(compareSemVer("2.1.0", "v2.0.9") > 0, true);
+  assert.equal(compareSemVer("2.0.0", "2.0.0-beta.1") > 0, true);
+  assert.equal(compareSemVer("2.0.0", "v2.0.0"), 0);
+  assert.equal(isNewerVersion("v2.0.1", "2.0.0"), true);
+  assert.equal(isNewerVersion("v2.0.0", "2.0.0"), false);
+
+  const sampleAssets: ReleaseAsset[] = [
+    { name: "DTMix Setup 2.0.1.exe.blockmap", downloadUrl: "https://github.com/a", size: 100 },
+    { name: "DTMix Setup 2.0.1.exe", downloadUrl: "https://github.com/setup", size: 7000 },
+    { name: "DTMix 2.0.1.exe", downloadUrl: "https://github.com/portable", size: 6900 },
+    { name: "DTMix-2.0.1-arm64-mac.zip", downloadUrl: "https://github.com/mac-arm64", size: 9000 },
+    { name: "DTMix-2.0.1-x64-mac.zip", downloadUrl: "https://github.com/mac-x64", size: 9200 },
+  ];
+
+  assert.equal(
+    selectBestAssetForPlatform(sampleAssets, {
+      platform: "win32",
+      arch: "x64",
+      isPortableWin: false,
+    })?.name,
+    "DTMix Setup 2.0.1.exe"
+  );
+  assert.equal(
+    selectBestAssetForPlatform(sampleAssets, {
+      platform: "win32",
+      arch: "x64",
+      isPortableWin: true,
+    })?.name,
+    "DTMix 2.0.1.exe"
+  );
+  assert.equal(
+    selectBestAssetForPlatform(sampleAssets, { platform: "darwin", arch: "arm64" })?.name,
+    "DTMix-2.0.1-arm64-mac.zip"
+  );
+  assert.equal(
+    selectBestAssetForPlatform(sampleAssets, { platform: "darwin", arch: "x64" })?.name,
+    "DTMix-2.0.1-x64-mac.zip"
+  );
+
+  const mockCheck = await checkForUpdates({
+    currentVersion: "2.0.0",
+    platform: "win32",
+    arch: "x64",
+    isPortableWin: false,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: "v2.0.1",
+          html_url: "https://github.com/dtoffice1921/DTMix/releases/tag/v2.0.1",
+          body: "Sửa lỗi và bổ sung nút cập nhật",
+          assets: [
+            {
+              name: "DTMix Setup 2.0.1.exe",
+              browser_download_url: "https://github.com/dtoffice1921/DTMix/releases/download/v2.0.1/DTMix%20Setup%202.0.1.exe",
+              size: 12345,
+            },
+          ],
+        }),
+        { status: 200 }
+      )) as typeof fetch,
+  });
+  assert.equal(mockCheck.hasUpdate, true);
+  assert.equal(mockCheck.latestVersion, "2.0.1");
+  assert.equal(mockCheck.recommendedAsset?.name, "DTMix Setup 2.0.1.exe");
+
+  // Streaming download verification
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-upd-"));
+  try {
+    const payloadBytes = Buffer.from("DTMix-Binary-Test-Content");
+    const dest = path.join(tmpDir, "update.bin");
+    const percents: number[] = [];
+    await downloadFileWithProgress({
+      url: "https://github.com/test",
+      destinationPath: dest,
+      expectedSize: payloadBytes.length,
+      onProgress: (p) => percents.push(p.percent),
+      fetchImpl: (async () =>
+        new Response(payloadBytes, {
+          status: 200,
+          headers: { "content-length": String(payloadBytes.length) },
+        })) as typeof fetch,
+    });
+    const written = await fs.promises.readFile(dest);
+    assert.deepEqual(written, payloadBytes);
+    assert.equal(percents[percents.length - 1], 100);
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }

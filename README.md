@@ -45,11 +45,23 @@ Yêu cầu **Node.js >= 22**:
 ```bash
 cd DTMix-Desktop
 npm install
-npm test          # Biên dịch & chạy 6 bộ kiểm thử lõi
+npm test          # Biên dịch & chạy 7 bộ kiểm thử lõi
 npm start         # Mở ứng dụng Electron ở chế độ phát triển
 npm run pack:mac  # Đóng gói bản macOS (.app / .zip)
 npm run pack:win  # Đóng gói bản Windows (.exe Setup & Portable)
 ```
+
+### Phát hành phiên bản cập nhật mới cho người dùng
+
+Ứng dụng kiểm tra phiên bản mới qua GitHub Releases (`/repos/dtoffice1921/DTMix/releases/latest`). Để phát hành bản mới (ví dụ `2.0.1`):
+
+1. Tăng `"version"` trong `DTMix-Desktop/package.json` lên `"2.0.1"`.
+2. Chạy `npm run pack:mac` và `npm run pack:win` để tạo bộ cài mới trong `DTMix-Desktop/release/`.
+3. Tạo GitHub Release tag `v2.0.1` và đính kèm:
+   - `DTMix Setup 2.0.1.exe`
+   - `DTMix 2.0.1.exe`
+   - `DTMix-2.0.1-arm64-mac.zip`
+4. Người dùng đang mở DTMix chỉ cần nhấn **Cập nhật** trên thanh tiêu đề để tải và cài bản mới.
 
 ---
 

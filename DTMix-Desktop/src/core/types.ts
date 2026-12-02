@@ -110,3 +110,35 @@ export function getDraftWarning(draft: ImportedQuestionDraft): string | null {
       return null;
   }
 }
+
+export interface ReleaseAsset {
+  name: string;
+  downloadUrl: string;
+  size: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  recommendedAsset: ReleaseAsset | null;
+  assets: ReleaseAsset[];
+}
+
+export interface UpdateDownloadProgress {
+  stage: "downloading" | "installing" | "completed";
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface UpdateInstallResult {
+  mode: "installing" | "downloaded" | "opened";
+  filePath?: string;
+  message: string;
+}

@@ -917,3 +917,46 @@ button {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.update-badge-btn {
+  background: #ffffff;
+  color: var(--pink);
+  border-color: #ffffff;
+  font-weight: 700;
+  animation: updatePulse 2s ease-in-out infinite;
+}
+
+@keyframes updatePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(255, 255, 255, 0);
+  }
+}
+
+.progress-track {
+  width: 100%;
+  height: 10px;
+  background: #ebe7e9;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--gradient);
+  transition: width 0.2s ease;
+}
+
+.release-notes-box {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-size: 12px;
+}

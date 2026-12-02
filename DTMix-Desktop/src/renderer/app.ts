@@ -7,6 +7,9 @@ import {
   type ImportedQuestionDraft,
   type MixedVariant,
   type QuestionType,
+  type ReleaseAsset,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
 } from "../core/types";
 
 declare global {
@@ -55,6 +58,15 @@ interface AppState {
   editingMultipleWarning: boolean;
   exportModal: LastExportState | null;
   lastExport: LastExportState | null;
+
+  // App updates
+  appVersion: string;
+  updateChecking: boolean;
+  updateModalOpen: boolean;
+  updateResult: UpdateCheckResult | null;
+  updateError: string | null;
+  updateProgress: UpdateDownloadProgress | null;
+  updateDoneMessage: string | null;
 }
 
 const DEFAULT_INFO: ImportedExamInfo = {
@@ -116,6 +128,14 @@ const state: AppState = {
   editingMultipleWarning: false,
   exportModal: null,
   lastExport: null,
+
+  appVersion: "2.0.0",
+  updateChecking: false,
+  updateModalOpen: false,
+  updateResult: null,
+  updateError: null,
+  updateProgress: null,
+  updateDoneMessage: null,
 };
 
 function escapeHtml(text: string): string {
@@ -553,6 +573,77 @@ function getSortedPresentParts(): string[] {
   return result;
 }
 
+function formatBytesMB(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function runCheckForUpdates(silent = false): Promise<void> {
+  if (state.updateChecking) return;
+  state.updateChecking = true;
+  if (!silent) {
+    state.updateModalOpen = true;
+    state.updateError = null;
+    state.updateDoneMessage = null;
+    render();
+  }
+  try {
+    const result = await window.dtmix.checkForUpdates();
+    state.updateResult = result;
+    state.updateError = null;
+    if (silent && result.hasUpdate) {
+      render();
+    }
+  } catch (err) {
+    if (!silent) {
+      state.updateError = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    state.updateChecking = false;
+    if (!silent) {
+      render();
+    }
+  }
+}
+
+async function runInstallUpdate(asset: ReleaseAsset, saveOnly: boolean): Promise<void> {
+  if (state.updateProgress) return;
+  state.updateError = null;
+  state.updateDoneMessage = null;
+  state.updateProgress = {
+    stage: "downloading",
+    receivedBytes: 0,
+    totalBytes: asset.size || 0,
+    percent: 0,
+    message: `Đang chuẩn bị tải ${asset.name}...`,
+  };
+  render();
+
+  try {
+    const res = await window.dtmix.installUpdate({ asset, saveOnly });
+    state.updateDoneMessage = res.message;
+  } catch (err) {
+    state.updateError = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.updateProgress = null;
+    render();
+  }
+}
+
+function renderUpdateButton(): string {
+  if (state.updateChecking && state.updateModalOpen) {
+    return `<button class="btn btn-ghost-light btn-sm" id="btn-check-update" disabled>Đang kiểm tra...</button>`;
+  }
+  if (state.updateResult?.hasUpdate) {
+    return `<button class="btn btn-sm update-badge-btn" id="btn-check-update">🔔 Có bản mới v${escapeHtml(
+      state.updateResult.latestVersion
+    )}</button>`;
+  }
+  return `<button class="btn btn-ghost-light btn-sm" id="btn-check-update">Cập nhật (v${escapeHtml(
+    state.appVersion
+  )})</button>`;
+}
+
 function renderWelcome(): string {
   const guideModalHtml =
     state.activeTab === "guide"
@@ -592,6 +683,7 @@ function renderWelcome(): string {
         </div>
         <div class="top-bar-right">
           <span class="pill-badge">Hoạt động ngoại tuyến · Không cần Internet</span>
+          ${renderUpdateButton()}
         </div>
       </header>
 
@@ -833,6 +925,7 @@ function renderWorkspace(): string {
           </div>
         </div>
         <div class="top-bar-right">
+          ${renderUpdateButton()}
           <button class="btn btn-ghost-light btn-sm" id="btn-load-other">Nạp file khác</button>
           <button class="btn btn-white btn-sm" id="btn-export-top">
             ${state.variants.length > 0 ? "Xuất gói đề thi (TNMaker.zip)" : "Tạo & Xuất gói đề thi"}
@@ -1156,6 +1249,9 @@ function bindEvents(): void {
     });
   });
 
+  document.getElementById("btn-check-update")?.addEventListener("click", () => {
+    void runCheckForUpdates(false);
+  });
   document.getElementById("btn-choose-docx")?.addEventListener("click", () => {
     void chooseAndLoadDocx();
   });
@@ -1435,6 +1531,145 @@ function bindEvents(): void {
   };
   document.getElementById("btn-export-modal-close")?.addEventListener("click", closeExportModal);
   document.getElementById("btn-export-modal-done")?.addEventListener("click", closeExportModal);
+
+  // Update modal actions
+  const closeUpdateModal = () => {
+    if (state.updateProgress) return;
+    state.updateModalOpen = false;
+    render();
+  };
+  document.getElementById("btn-update-modal-close")?.addEventListener("click", closeUpdateModal);
+  document.getElementById("btn-update-modal-done")?.addEventListener("click", closeUpdateModal);
+  document.getElementById("btn-update-recheck")?.addEventListener("click", () => {
+    void runCheckForUpdates(false);
+  });
+  document.getElementById("btn-update-install-now")?.addEventListener("click", () => {
+    const asset = state.updateResult?.recommendedAsset;
+    if (asset) void runInstallUpdate(asset, false);
+  });
+  document.getElementById("btn-update-save-only")?.addEventListener("click", () => {
+    const asset = state.updateResult?.recommendedAsset;
+    if (asset) void runInstallUpdate(asset, true);
+  });
+  root.querySelectorAll<HTMLElement>("[data-open-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const url = btn.dataset.openUrl;
+      if (url) void window.dtmix.openExternalUrl(url);
+    });
+  });
+}
+
+function renderUpdateModal(): string {
+  if (!state.updateModalOpen) return "";
+
+  const res = state.updateResult;
+  const asset = res?.recommendedAsset ?? null;
+  const isBusy = Boolean(state.updateChecking || state.updateProgress);
+
+  let bodyHtml = "";
+  if (state.updateChecking) {
+    bodyHtml = `
+      <div style="display:flex; align-items:center; gap:10px; padding:12px 0;">
+        <div class="spinner"></div>
+        <span>Đang kiểm tra phiên bản mới từ GitHub...</span>
+      </div>
+    `;
+  } else if (state.updateError) {
+    bodyHtml = `
+      <div class="error-banner" style="max-width:none;">${escapeHtml(state.updateError)}</div>
+      <div style="color:var(--ink-muted); font-size:12px;">
+        Phiên bản hiện tại: <strong>v${escapeHtml(state.appVersion)}</strong>
+      </div>
+    `;
+  } else if (res && res.hasUpdate) {
+    const sizeText = asset && asset.size > 0 ? ` (${formatBytesMB(asset.size)})` : "";
+    const progressHtml = state.updateProgress
+      ? `
+        <div class="field-group">
+          <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:600;">
+            <span>${escapeHtml(state.updateProgress.message)}</span>
+            <span>${state.updateProgress.percent}%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style="width:${state.updateProgress.percent}%;"></div>
+          </div>
+        </div>
+      `
+      : "";
+
+    const doneHtml = state.updateDoneMessage
+      ? `<div class="variant-status">${escapeHtml(state.updateDoneMessage)}</div>`
+      : "";
+
+    bodyHtml = `
+      <div class="detect-pill">Phát hiện phiên bản mới: v${escapeHtml(
+        res.latestVersion
+      )} (hiện tại: v${escapeHtml(res.currentVersion)})</div>
+      ${
+        res.releaseNotes
+          ? `<div class="field-group">
+              <label class="field-label">Ghi chú phát hành</label>
+              <div class="release-notes-box">${escapeHtml(res.releaseNotes)}</div>
+            </div>`
+          : ""
+      }
+      ${
+        asset
+          ? `<div class="last-export-card">
+              <div><strong>Tệp cập nhật phù hợp cho máy bạn:</strong></div>
+              <div>📦 ${escapeHtml(asset.name)}${escapeHtml(sizeText)}</div>
+            </div>`
+          : `<div class="notice-box" style="margin-top:0;">Không tìm thấy tệp tự động cho hệ điều hành này. Vui lòng nhấn "Mở trang GitHub" để tải thủ công.</div>`
+      }
+      ${progressHtml}
+      ${doneHtml}
+    `;
+  } else if (res) {
+    bodyHtml = `
+      <div class="variant-status">
+        ✓ Bạn đang sử dụng phiên bản mới nhất: <strong>v${escapeHtml(res.currentVersion)}</strong> (GitHub: v${escapeHtml(res.latestVersion)}).
+      </div>
+      ${
+        res.releaseNotes
+          ? `<div class="field-group">
+              <label class="field-label">Thông tin bản hiện tại (${escapeHtml(res.tagName)})</label>
+              <div class="release-notes-box">${escapeHtml(res.releaseNotes)}</div>
+            </div>`
+          : ""
+      }
+    `;
+  }
+
+  const githubUrl = res?.releaseUrl || "https://github.com/dtoffice1921/DTMix/releases";
+
+  return `
+    <div class="modal-backdrop">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>Kiểm tra cập nhật DTMix</h3>
+          <button class="btn btn-secondary btn-xs" id="btn-update-modal-close" ${isBusy ? "disabled" : ""}>✕</button>
+        </div>
+        <div class="modal-body">
+          ${bodyHtml}
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-open-url="${escapeHtml(githubUrl)}">Mở trang GitHub</button>
+          ${
+            !state.updateChecking && !state.updateProgress
+              ? `<button class="btn btn-secondary" id="btn-update-recheck">Kiểm tra lại</button>`
+              : ""
+          }
+          ${
+            res?.hasUpdate && asset && !state.updateProgress
+              ? `<button class="btn btn-soft" id="btn-update-save-only">Tải về Downloads</button>
+                 <button class="btn btn-primary" id="btn-update-install-now">Tải & Cập nhật ngay</button>`
+              : ""
+          }
+          <button class="btn btn-secondary" id="btn-update-modal-done" ${isBusy ? "disabled" : ""}>Đóng</button>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function render(): void {
@@ -1446,15 +1681,31 @@ function render(): void {
     ? `<div class="busy-overlay"><div class="busy-card"><div class="spinner"></div><span>${escapeHtml(state.busyMessage)}</span></div></div>`
     : "";
 
-  root.innerHTML = `${mainHtml}${renderEditorModal()}${renderExportModal()}${busyHtml}`;
+  root.innerHTML = `${mainHtml}${renderEditorModal()}${renderExportModal()}${renderUpdateModal()}${busyHtml}`;
   bindEvents();
 }
 
 function bootstrap(): void {
   render();
 
+  void window.dtmix.getAppVersion().then((ver) => {
+    if (ver) {
+      state.appVersion = ver;
+      render();
+    }
+  });
+
   window.dtmix.onTriggerOpen(() => {
     void chooseAndLoadDocx();
+  });
+
+  window.dtmix.onTriggerCheckUpdate(() => {
+    void runCheckForUpdates(false);
+  });
+
+  window.dtmix.onUpdateProgress((prog) => {
+    state.updateProgress = prog;
+    render();
   });
 
   window.dtmix.onOpenDocxPath((filePath) => {
@@ -1466,6 +1717,11 @@ function bootstrap(): void {
       void loadDocxFromPath(filePath);
     }
   });
+
+  // Silent background check at startup; offline failures remain silent.
+  setTimeout(() => {
+    void runCheckForUpdates(true);
+  }, 1500);
 }
 
 bootstrap();
