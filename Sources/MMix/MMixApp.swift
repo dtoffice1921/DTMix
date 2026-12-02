@@ -3,6 +3,20 @@ import SwiftData
 import UniformTypeIdentifiers
 import AppKit
 
+@MainActor
+final class MMixAppState: ObservableObject {
+    static let shared = MMixAppState()
+    @Published var pendingExternalURL: URL?
+    var activeWorkingDirectory: URL?
+
+    func cleanupWorkingDirectory() {
+        if let dir = activeWorkingDirectory {
+            try? FileManager.default.removeItem(at: dir)
+            activeWorkingDirectory = nil
+        }
+    }
+}
+
 @main
 @MainActor
 struct MMixApp {
@@ -28,6 +42,10 @@ private final class MMixApplicationDelegate: NSObject, NSApplicationDelegate {
         setupWindow()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        MMixAppState.shared.cleanupWorkingDirectory()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             if let window {
@@ -47,14 +65,12 @@ private final class MMixApplicationDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        MMixAppState.shared.pendingExternalURL = first
         if window == nil {
             setupWindow()
         }
-        guard let first = filenames.first else { return }
-        let url = URL(fileURLWithPath: first)
-        NotificationCenter.default.post(name: NSNotification.Name("MMixOpenExternalFile"), object: url)
-        sender.reply(toOpenOrPrint: .success)
     }
 
     private func setupWindow() {
@@ -63,40 +79,44 @@ private final class MMixApplicationDelegate: NSObject, NSApplicationDelegate {
             existing.orderFrontRegardless()
             return
         }
-        do {
-            let schema = Schema([
-                CurriculumNode.self,
-                SourceDocument.self,
-                Question.self,
-                QuestionOption.self,
-                QuestionAssertion.self,
-                ShortAnswer.self,
-                MediaAsset.self,
-                Exam.self,
-                MatrixCell.self,
-                ExamQuestion.self
-            ])
-            let container = try ModelContainer(for: schema)
-            let rootView = ContentView()
-                .frame(minWidth: 980, minHeight: 640)
-                .tint(MMixTheme.coral)
-                .modelContainer(container)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            window.title = "MMix 2.0"
-            window.appearance = NSAppearance(named: .aqua)
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: rootView)
-            window.center()
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            self.window = window
-        } catch {
-            let alert = NSAlert(error: error)
-            alert.messageText = "MMix không thể khởi tạo dữ liệu"
-            alert.informativeText = "Hãy gửi lại nội dung hộp thoại này để tôi sửa cấu hình SwiftData."
+        let schema = Schema([
+            CurriculumNode.self,
+            SourceDocument.self,
+            Question.self,
+            QuestionOption.self,
+            QuestionAssertion.self,
+            ShortAnswer.self,
+            MediaAsset.self,
+            Exam.self,
+            MatrixCell.self,
+            ExamQuestion.self
+        ])
+        let container: ModelContainer
+        if let persistent = try? ModelContainer(for: schema) {
+            container = persistent
+        } else if let fallback = try? ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]) {
+            container = fallback
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "DTMix không thể khởi tạo dữ liệu"
+            alert.informativeText = "Không thể tạo vùng lưu trữ tạm cho ứng dụng."
             alert.runModal()
             NSApp.terminate(nil)
+            return
         }
+        let rootView = ContentView()
+            .frame(minWidth: 980, minHeight: 640)
+            .tint(MMixTheme.coral)
+            .modelContainer(container)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "DTMix"
+        window.appearance = NSAppearance(named: .aqua)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: rootView)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        self.window = window
     }
 }
 
@@ -159,11 +179,20 @@ struct OverviewView: View {
 }
 
 struct QuestionBankView: View {
+    private enum ActiveSheet: Identifiable {
+        case create(QuestionType)
+        case edit(Question)
+
+        var id: String {
+            switch self {
+            case .create(let type): "create-\(type.rawValue)"
+            case .edit(let question): "edit-\(question.id.uuidString)"
+            }
+        }
+    }
+
     @Query(sort: \Question.updatedAt, order: .reverse) private var questions: [Question]
-    @State private var showingEditor = false
-    @State private var showingTrueFalseEditor = false
-    @State private var showingShortAnswerEditor = false
-    @State private var editingQuestion: Question?
+    @State private var activeSheet: ActiveSheet?
     @State private var searchText = ""
     @State private var selectedGrade = 0
     @State private var selectedDifficulty = ""
@@ -174,13 +203,12 @@ struct QuestionBankView: View {
     private var filteredQuestions: [Question] {
         let query = searchText.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
         return questions.filter { question in
-            let searchable = searchableText(for: question)
-            let matchesSearch = query.isEmpty || searchable.contains(query)
             let matchesGrade = selectedGrade == 0 || question.grade == selectedGrade
             let matchesDifficulty = selectedDifficulty.isEmpty || question.difficultyRawValue == selectedDifficulty
             let matchesType = selectedType.isEmpty || question.typeRawValue == selectedType
             let matchesAnswer = selectedAnswerStatus.isEmpty || question.answerStatusRawValue == selectedAnswerStatus
-            return matchesSearch && matchesGrade && matchesDifficulty && matchesType && matchesAnswer
+            guard matchesGrade && matchesDifficulty && matchesType && matchesAnswer else { return false }
+            return query.isEmpty || searchableText(for: question).contains(query)
         }
     }
 
@@ -199,20 +227,20 @@ struct QuestionBankView: View {
             questionResults
         }
         .padding(32)
-        .sheet(isPresented: $showingEditor) {
-            QuestionEditorView(question: editingQuestion)
-        }
-        .sheet(isPresented: $showingTrueFalseEditor) {
-            TrueFalseEditorView(question: editingQuestion)
-        }
-        .sheet(isPresented: $showingShortAnswerEditor) {
-            ShortAnswerEditorView(question: editingQuestion)
-        }
-        .sheet(item: $editingQuestion) { question in
-            switch question.type {
-            case .multipleChoice: QuestionEditorView(question: question)
-            case .trueFalse: TrueFalseEditorView(question: question)
-            case .shortAnswer, .essay: ShortAnswerEditorView(question: question)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .create(let type):
+                switch type {
+                case .multipleChoice: QuestionEditorView(question: nil)
+                case .trueFalse: TrueFalseEditorView(question: nil)
+                case .shortAnswer, .essay: ShortAnswerEditorView(question: nil)
+                }
+            case .edit(let question):
+                switch question.type {
+                case .multipleChoice: QuestionEditorView(question: question)
+                case .trueFalse: TrueFalseEditorView(question: question)
+                case .shortAnswer, .essay: ShortAnswerEditorView(question: question)
+                }
             }
         }
     }
@@ -222,9 +250,9 @@ struct QuestionBankView: View {
             TextField("Tìm câu hỏi, nguồn, từ khóa…", text: $searchText)
                 .textFieldStyle(.roundedBorder)
             Menu("Thêm câu hỏi", systemImage: "plus") {
-                Button("Một đáp án") { editingQuestion = nil; showingEditor = true }
-                Button("Đúng / Sai") { editingQuestion = nil; showingTrueFalseEditor = true }
-                Button("Trả lời ngắn") { editingQuestion = nil; showingShortAnswerEditor = true }
+                Button("Một đáp án") { activeSheet = .create(.multipleChoice) }
+                Button("Đúng / Sai") { activeSheet = .create(.trueFalse) }
+                Button("Trả lời ngắn") { activeSheet = .create(.shortAnswer) }
             }
             .menuStyle(.borderedButton)
         }
@@ -275,7 +303,7 @@ struct QuestionBankView: View {
     }
 
     private func edit(_ question: Question) {
-        editingQuestion = question
+        activeSheet = .edit(question)
     }
 }
 
@@ -493,13 +521,26 @@ struct WordImportView: View {
 }
 
 struct SettingsView: View {
+    @Query private var questions: [Question]
+    @Query private var exams: [Exam]
+    @State private var backupMessage = ""
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("Thư viện MMix") {
-                    LabeledContent("Trạng thái", value: "Chưa tạo thư viện")
-                    Button("Chọn thư viện…") { }
-                    Button("Sao lưu ngay…") { }
+                    LabeledContent("Trạng thái", value: questions.isEmpty && exams.isEmpty ? "Chưa có dữ liệu" : "\(questions.count) câu hỏi · \(exams.count) đề")
+                    Button("Mở thư mục dữ liệu…") {
+                        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                            NSWorkspace.shared.open(appSupport)
+                        }
+                    }
+                    Button("Sao lưu ngay…") { backupLibrary() }
+                    if !backupMessage.isEmpty {
+                        Text(backupMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section("Danh mục") {
                     NavigationLink("Quản lý chủ đề") {
@@ -512,6 +553,39 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .padding(32)
             .navigationTitle("Cài đặt")
+        }
+    }
+
+    private func backupLibrary() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "MMix-Backup.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        struct BackupPayload: Codable {
+            let exportedAt: Date
+            let questionCount: Int
+            let examCount: Int
+            let questionCodes: [String]
+            let examTitles: [String]
+        }
+
+        let payload = BackupPayload(
+            exportedAt: .now,
+            questionCount: questions.count,
+            examCount: exams.count,
+            questionCodes: questions.map(\.code),
+            examTitles: exams.map(\.title)
+        )
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(payload)
+            try data.write(to: url, options: .atomic)
+            backupMessage = "Đã sao lưu thông tin \(questions.count) câu hỏi và \(exams.count) đề."
+        } catch {
+            backupMessage = "Không thể sao lưu: \(error.localizedDescription)"
         }
     }
 }

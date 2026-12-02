@@ -4,13 +4,13 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 CLANG_MODULE_CACHE_PATH=/private/tmp/mmix-module-cache \
 SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/mmix-swiftpm-cache \
-swift build --disable-sandbox --package-path "$ROOT"
+swift build -c release --disable-sandbox --package-path "$ROOT"
 
-APP="$ROOT/MMix.app"
+APP="$ROOT/DTMix.app"
 CONTENTS="$APP/Contents"
-mkdir -p "$CONTENTS/MacOS"
-cp "$ROOT/.build/debug/MMix" "$CONTENTS/MacOS/MMix"
 RESOURCES="$CONTENTS/Resources"
+mkdir -p "$CONTENTS/MacOS" "$RESOURCES"
+cp "$ROOT/.build/release/MMix" "$CONTENTS/MacOS/MMix"
 rm -rf "$RESOURCES/MMix.iconset" "$RESOURCES/MMix.icns"
 ASSETSET="$ROOT/Resources/Assets.xcassets/AppIcon.appiconset"
 mkdir -p "$ASSETSET"
@@ -31,13 +31,25 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>vn.mmix.app</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>MMix 2.0</string>
-    <key>CFBundleDisplayName</key><string>MMix 2.0</string>
+    <key>CFBundleName</key><string>DTMix</string>
+    <key>CFBundleDisplayName</key><string>DTMix</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>2.0</string>
     <key>CFBundleVersion</key><string>2.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Microsoft Word Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.openxmlformats.wordprocessingml.document</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

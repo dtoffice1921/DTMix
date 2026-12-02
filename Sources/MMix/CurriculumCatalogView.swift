@@ -61,7 +61,10 @@ struct CurriculumCatalogView: View {
                     if node.isArchived {
                         Text("Đã lưu trữ").foregroundStyle(.secondary).font(.caption)
                     } else {
-                        Button("Lưu trữ") { node.isArchived = true }
+                        Button("Lưu trữ") {
+                            node.isArchived = true
+                            try? modelContext.save()
+                        }
                             .buttonStyle(.borderless)
                     }
                 }

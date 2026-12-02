@@ -2,6 +2,11 @@
 .build/
 .swiftpm/
 MMix.app/
+DTMix.app/
+backups/
+DTMix-Desktop/node_modules/
+DTMix-Desktop/dist/
+DTMix-Desktop/release/
 /main
 /*.docx
 /*.zip

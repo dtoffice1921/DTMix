@@ -62,7 +62,7 @@ struct QuestionPreviewView: View {
     }
 
     private func exportDocx() {
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "\(question.code).docx"; panel.allowedContentTypes = [.init(filenameExtension: "docx")!]
+        let panel = NSSavePanel(); panel.nameFieldStringValue = "\(question.code).docx"; panel.allowedContentTypes = [UTType(filenameExtension: "docx") ?? .data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try QuestionExportService.exportDocx(question: question, includeAnswerKey: mode != .student, to: url); message = "Đã xuất Word." } catch { message = error.localizedDescription }
     }

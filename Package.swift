@@ -8,6 +8,10 @@ let package = Package(
         .executable(name: "MMix", targets: ["MMix"])
     ],
     targets: [
-        .executableTarget(name: "MMix")
+        .executableTarget(name: "MMix"),
+        .testTarget(
+            name: "MMixTests",
+            dependencies: ["MMix"]
+        )
     ]
 )

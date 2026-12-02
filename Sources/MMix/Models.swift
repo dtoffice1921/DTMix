@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-enum QuestionType: String, Codable, CaseIterable, Hashable {
+enum QuestionType: String, Codable, CaseIterable, Hashable, Sendable {
     case multipleChoice
     case trueFalse
     case shortAnswer

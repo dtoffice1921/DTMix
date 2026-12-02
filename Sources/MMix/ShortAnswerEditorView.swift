@@ -26,10 +26,14 @@ struct ShortAnswerEditorView: View {
         _explanation = State(initialValue: question?.explanation ?? "")
     }
 
+    private var isEssay: Bool {
+        question?.type == .essay
+    }
+
     private var canSave: Bool {
         !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !stem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        (isEssay || !answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var body: some View {
@@ -38,7 +42,7 @@ struct ShortAnswerEditorView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(question == nil ? "Thêm câu hỏi" : "Sửa câu hỏi")
                         .font(.title2.weight(.semibold))
-                    Text("Trắc nghiệm trả lời ngắn")
+                    Text(isEssay ? "Câu hỏi tự luận" : "Trắc nghiệm trả lời ngắn")
                         .foregroundStyle(.secondary)
                         .font(.subheadline)
                 }
@@ -115,9 +119,15 @@ struct ShortAnswerEditorView: View {
             modelContext.insert(target)
         }
 
-        let answer = ShortAnswer(answerText: answerText)
-        answer.question = target
-        target.shortAnswer = answer
+        let trimmedAnswer = answerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAnswer.isEmpty {
+            let answer = ShortAnswer(answerText: answerText)
+            answer.question = target
+            target.shortAnswer = answer
+        }
+        if isEssay {
+            target.answerStatus = .complete
+        }
 
         let normalizedTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         if normalizedTopic.isEmpty {

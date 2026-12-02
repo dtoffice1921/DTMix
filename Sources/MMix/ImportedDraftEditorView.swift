@@ -2,11 +2,13 @@ import SwiftUI
 
 struct ImportedDraftEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    private let originalDraft: ImportedQuestionDraft
     @State private var draft: ImportedQuestionDraft
     let onSave: (ImportedQuestionDraft) -> Void
     var onSplit: ((ImportedQuestionDraft, ImportedQuestionDraft) -> Void)? = nil
 
     init(draft: ImportedQuestionDraft, onSave: @escaping (ImportedQuestionDraft) -> Void, onSplit: ((ImportedQuestionDraft, ImportedQuestionDraft) -> Void)? = nil) {
+        self.originalDraft = draft
         _draft = State(initialValue: draft)
         self.onSave = onSave
         self.onSplit = onSplit
@@ -70,8 +72,8 @@ struct ImportedDraftEditorView: View {
                         }
                         HStack {
                             Button("+ Thêm phương án") {
-                                let labels = ["A", "B", "C", "D", "E"]
-                                let label = labels.indices.contains(draft.options.count) ? labels[draft.options.count] : "A"
+                                let labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
+                                let label = labels.indices.contains(draft.options.count) ? labels[draft.options.count] : "\(draft.options.count + 1)"
                                 draft.options.append("\(label). ")
                             }
                             .buttonStyle(.bordered)
@@ -86,7 +88,9 @@ struct ImportedDraftEditorView: View {
                         }
                         Picker("Đáp án đúng", selection: answerBinding) {
                             Text("Chưa chọn").tag("")
-                            ForEach(["A", "B", "C", "D"], id: \.self) { Text($0).tag($0) }
+                            let pool = ["A", "B", "C", "D", "E", "F", "G", "H"]
+                            let labels = Array(pool.prefix(max(4, min(pool.count, draft.options.count))))
+                            ForEach(labels, id: \.self) { Text($0).tag($0) }
                         }
                     }
                 } else if draft.type == .trueFalse {
@@ -98,8 +102,8 @@ struct ImportedDraftEditorView: View {
                             }
                         }
                         Button("+ Thêm mệnh đề") {
-                            let labels = ["a", "b", "c", "d"]
-                            let label = labels.indices.contains(draft.assertions.count) ? labels[draft.assertions.count] : "a"
+                            let labels = ["a", "b", "c", "d", "e", "f", "g", "h"]
+                            let label = labels.indices.contains(draft.assertions.count) ? labels[draft.assertions.count] : "\(draft.assertions.count + 1)"
                             draft.assertions.append("\(label)) ")
                         }
                         .buttonStyle(.bordered)
@@ -127,7 +131,24 @@ struct ImportedDraftEditorView: View {
             .navigationTitle("Rà soát câu \(draft.number)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Lưu") { onSave(draft); dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        var updated = draft
+                        let stemOrStructureChanged = updated.stem != originalDraft.stem ||
+                            updated.type != originalDraft.type ||
+                            updated.part != originalDraft.part
+                        let optionsOrAssertionsChanged = updated.options != originalDraft.options ||
+                            updated.assertions != originalDraft.assertions
+                        if stemOrStructureChanged {
+                            updated.hasStemEdits = true
+                            updated.hasContentEdits = true
+                        } else if optionsOrAssertionsChanged {
+                            updated.hasContentEdits = true
+                        }
+                        onSave(updated)
+                        dismiss()
+                    }
+                }
             }
         }
         .frame(minWidth: 640, minHeight: 520)
@@ -139,6 +160,18 @@ struct ImportedDraftEditorView: View {
         if extracted.count >= 2 {
             draft.options = extracted.map(\.fullOption)
             return
+        }
+        let stem = draft.stem
+        if let optionStartRegex = try? NSRegularExpression(pattern: #"(?:^|\n|\s{2,})A\s*[:.]\s*"#),
+           let firstMatch = optionStartRegex.firstMatch(in: stem, range: NSRange(stem.startIndex..<stem.endIndex, in: stem)),
+           let matchRange = Range(firstMatch.range, in: stem) {
+            let optionTail = String(stem[matchRange.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let extractedFromTail = WordImportService.extractMultipleChoiceOptions(from: optionTail, markedTexts: [])
+            if extractedFromTail.count >= 2 {
+                draft.options = extractedFromTail.map(\.fullOption)
+                draft.stem = String(stem[..<matchRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return
+            }
         }
         let extractedFromStem = WordImportService.extractMultipleChoiceOptions(from: draft.stem, markedTexts: [])
         if extractedFromStem.count >= 2 {
@@ -169,13 +202,14 @@ struct ImportedDraftEditorView: View {
     }
 
     private func trueFalseBinding(_ index: Int) -> Binding<Bool> {
-        let label = ["a", "b", "c", "d"].indices.contains(index) ? ["a", "b", "c", "d"][index] : String(index + 1)
+        let pool = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        let label = pool.indices.contains(index) ? pool[index] : String(index + 1)
         return Binding(get: {
             markedTrueFalseLabels.contains(label)
         }, set: { isMarked in
             var labels = markedTrueFalseLabels
             if isMarked { labels.insert(label) } else { labels.remove(label) }
-            draft.answerText = labels.sorted().joined(separator: ",")
+            draft.answerText = labels.sorted().joined(separator: ", ")
         })
     }
 

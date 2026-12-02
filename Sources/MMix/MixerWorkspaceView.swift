@@ -12,22 +12,27 @@ enum MMixTheme {
 }
 
 struct MixerWorkspaceView: View {
+    @ObservedObject private var appState = MMixAppState.shared
     @State private var isLoading = false
     @State private var sourceURL: URL?
+    @State private var originalSourceURL: URL?
     @State private var sourceName = "Chưa chọn file"
     @State private var drafts: [ImportedQuestionDraft] = []
     @State private var message = "Kéo thả file .docx vào vùng bên dưới hoặc bấm Chọn tệp."
     @State private var isTargeted = false
     @State private var codeStart = 1201
     @State private var codeCount = 4
-    @State private var variantCount = 0
     @State private var keepPartOrder = true
+    @State private var fitFourA4Pages = true
     @State private var part1Rule = 3
     @State private var part2Rule = 3
     @State private var part3Rule = 3
     @State private var part4Rule = 0
     @State private var variants: [MixedVariant] = []
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration = 0
     @State private var showingHelp = false
+    @State private var errorAlertTitle = "Không thể đọc file"
     @State private var errorMessage: String?
     @State private var exportResult: ExportResultInfo?
     @State private var lastExportURL: URL?
@@ -39,18 +44,7 @@ struct MixerWorkspaceView: View {
     @State private var academicYear = "2026 – 2027"
     @State private var durationText = "45"
 
-    private var part1Count: Int { drafts.filter { $0.part == "Phần I" }.count }
-    private var part2Count: Int { drafts.filter { $0.part == "Phần II" }.count }
-    private var part3Count: Int { drafts.filter { $0.part == "Phần III" }.count }
     private var part4Count: Int { drafts.filter { $0.part == "Phần IV" }.count }
-
-    private var part3Subtitle: String {
-        if part4Count > 0 { return "trả lời ngắn" }
-        if drafts.contains(where: { $0.part == "Phần III" && ($0.type == .essay || $0.stem.lowercased().contains("tự luận") || $0.part.lowercased().contains("tự luận")) }) {
-            return "tự luận"
-        }
-        return "trả lời ngắn"
-    }
     private var canMix: Bool { !drafts.isEmpty && codeCount > 0 }
 
     var body: some View {
@@ -61,7 +55,6 @@ struct MixerWorkspaceView: View {
                         header
                         modeTabs
                         uploadCard
-                        mixCard
                         guideCard
                     }
                     .padding(32)
@@ -89,7 +82,7 @@ struct MixerWorkspaceView: View {
                 }
             }
         }
-        .alert("Không thể đọc file", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+        .alert(errorAlertTitle, isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK", role: .cancel) { errorMessage = nil }
         } message: {
             Text(errorMessage ?? "")
@@ -103,8 +96,15 @@ struct MixerWorkspaceView: View {
                 exportResult = nil
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("MMixOpenExternalFile"))) { notif in
-            if let url = notif.object as? URL {
+        .onAppear {
+            if let url = appState.pendingExternalURL {
+                appState.pendingExternalURL = nil
+                loadAsync(url: url)
+            }
+        }
+        .onChange(of: appState.pendingExternalURL) { _, newURL in
+            if let url = newURL {
+                appState.pendingExternalURL = nil
                 loadAsync(url: url)
             }
         }
@@ -113,7 +113,7 @@ struct MixerWorkspaceView: View {
     private var importedWorkspace: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("MMix 2.0 – Trộn đề").font(.title2.bold())
+                Text("DTMix – Trộn đề").font(.title2.bold())
                 Spacer()
                 if !variants.isEmpty {
                     Button {
@@ -123,6 +123,7 @@ struct MixerWorkspaceView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(MMixTheme.pink)
+                    .disabled(isLoading)
                 }
                 Text(sourceName).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                 Button("Nạp file khác", systemImage: "arrow.triangle.2.circlepath") { chooseWordFile() }
@@ -139,9 +140,21 @@ struct MixerWorkspaceView: View {
                 inputPanel
                     .frame(width: 310)
                 Divider()
-                ExamPreviewPane(drafts: $drafts, sourceURL: sourceURL, onDraftsChanged: { updateVariantsIfGenerated() })
+                ExamPreviewPane(
+                    drafts: $drafts,
+                    sourceURL: sourceURL,
+                    originalSourceURL: originalSourceURL,
+                    onDraftsChanged: { updateVariantsIfGenerated() },
+                    onDraftEdited: { oldDraft, newDraft in
+                        syncVariantEdits(from: oldDraft, to: newDraft)
+                    },
+                    onDraftAnswerUpdated: { syncVariantAnswer(for: $0) }
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isTargeted) { providers in
+            handleDrop(providers: providers)
         }
     }
 
@@ -176,6 +189,8 @@ struct MixerWorkspaceView: View {
                 codeStartInput
                 codeCountInput
                 Toggle("Giữ nguyên vị trí phần", isOn: $keepPartOrder)
+                Toggle("Ưu tiên mỗi mã ≤ 4 trang A4 (in A3)", isOn: $fitFourA4Pages)
+                    .help("Dùng khổ A4 dọc và cùng một cỡ chữ cho mọi mã đề (ưu tiên 13 pt, tự giảm còn 12 pt nếu cần để đạt tối đa 4 trang mà không cắt nội dung).")
                 MixRulePicker(title: "Phần I", value: $part1Rule)
                 MixRulePicker(title: "Phần II", value: $part2Rule)
                 MixRulePicker(title: "Phần III", value: $part3Rule)
@@ -185,7 +200,11 @@ struct MixerWorkspaceView: View {
                 HStack {
                     Button("Tạo mã đề", systemImage: "shuffle") { createVariants() }
                         .buttonStyle(.borderedProminent)
-                    Button("Đọc lại", systemImage: "arrow.clockwise") { if let sourceURL { loadAsync(url: sourceURL) } }
+                    Button("Đọc lại", systemImage: "arrow.clockwise") {
+                        if let reloadTarget = originalSourceURL ?? sourceURL {
+                            loadAsync(url: reloadTarget)
+                        }
+                    }
                         .buttonStyle(.bordered)
                         .disabled(isLoading)
                 }
@@ -203,6 +222,7 @@ struct MixerWorkspaceView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(MMixTheme.pink)
+                    .disabled(isLoading)
                     .controlSize(.large)
 
                     if let lastExport = lastExportURL {
@@ -243,7 +263,7 @@ struct MixerWorkspaceView: View {
 
     private var header: some View {
         VStack(spacing: 8) {
-            Text("MMix 2.0 – Trộn đề trắc nghiệm")
+            Text("DTMix – Trộn đề trắc nghiệm")
                 .font(.system(size: 30, weight: .bold))
             Text("Nạp đề Word, tạo nhiều mã đề và xuất kết quả nhanh chóng")
                 .font(.body)
@@ -309,12 +329,7 @@ struct MixerWorkspaceView: View {
             .buttonStyle(.plain)
             .disabled(isLoading)
             .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isTargeted) { providers in
-                guard let provider = providers.first else { return false }
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    DispatchQueue.main.async { loadAsync(url: url) }
-                }
-                return true
+                handleDrop(providers: providers)
             }
             HStack {
                 Button("Chọn tệp", systemImage: "folder") { chooseWordFile() }
@@ -322,7 +337,7 @@ struct MixerWorkspaceView: View {
                     .disabled(isLoading)
                 if sourceURL != nil {
                     Button("Đọc lại", systemImage: "arrow.clockwise") {
-                        if let sourceURL { loadAsync(url: sourceURL) }
+                        if let reloadTarget = originalSourceURL ?? sourceURL { loadAsync(url: reloadTarget) }
                     }
                     .buttonStyle(.bordered)
                     .disabled(isLoading)
@@ -333,145 +348,6 @@ struct MixerWorkspaceView: View {
         .background(.white, in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(MMixTheme.coral.opacity(0.12), lineWidth: 1))
         .shadow(color: .black.opacity(0.05), radius: 12, y: 5)
-    }
-
-    private var analysisCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label("Đã nhận diện đề", systemImage: "checkmark.seal.fill")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.green)
-            HStack(spacing: 12) {
-                CountTile(title: "Phần I", value: part1Count, subtitle: "một đáp án")
-                CountTile(title: "Phần II", value: part2Count, subtitle: "đúng / sai")
-                CountTile(title: "Phần III", value: part3Count, subtitle: part3Subtitle)
-                if part4Count > 0 {
-                    CountTile(title: "Phần IV", value: part4Count, subtitle: "tự luận")
-                }
-            }
-            Text("MMix chỉ dùng cấu trúc này để giữ nguyên thứ tự phần và cập nhật đáp án sau khi trộn.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .padding(24)
-        .background(.white, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(MMixTheme.orange.opacity(0.18), lineWidth: 1))
-    }
-
-    private var mixCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Tạo mã đề")
-                .font(.title2.weight(.semibold))
-            HStack(spacing: 16) {
-                codeStartInput
-                codeCountInput
-            }
-            HStack(spacing: 10) {
-                Button("Tạo mã đề", systemImage: "shuffle") {
-                    variants = MixingEngine.makeVariants(
-                        from: drafts,
-                        startCode: codeStart,
-                        count: canMix ? codeCount : 0,
-                        keepPartOrder: keepPartOrder,
-                        rules: ["Phần I": part1Rule, "Phần II": part2Rule, "Phần III": part3Rule, "Phần IV": part4Rule]
-                    )
-                    variantCount = variants.count
-                    message = "Đã chuẩn bị \(variantCount) mã đề."
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canMix)
-
-                Button {
-                    exportPackageZip()
-                } label: {
-                    Label("Xuất gói đề thi (TNMaker.zip)", systemImage: "shippingbox.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(MMixTheme.pink)
-                .disabled(variantCount == 0)
-            }
-
-            if variantCount > 0 {
-                Text("Các mã đã chuẩn bị: " + (0..<variantCount).map { String(codeStart + $0) }.joined(separator: ", "))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let lastExport = lastExportURL {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text("Đã xuất:")
-                        .font(.caption.weight(.semibold))
-                    Text(lastExport.lastPathComponent)
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Mở thư mục", systemImage: "folder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([lastExport])
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-
-                    Button("Mở file", systemImage: "arrow.up.forward.app") {
-                        NSWorkspace.shared.open(lastExport)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                .padding(10)
-                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.green.opacity(0.3), lineWidth: 1))
-            }
-        }
-        .padding(24)
-        .background(.white, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(MMixTheme.pink.opacity(0.13), lineWidth: 1))
-    }
-
-    private var variantsCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("Xem nhanh mã đề đã tạo", systemImage: "checkmark.circle.fill")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.green)
-            ForEach(variants) { variant in
-                HStack {
-                    Text("Mã \(variant.code)").font(.headline)
-                    Spacer()
-                    Text("\(variant.questions.count) câu").foregroundStyle(.secondary)
-                    if let first = variant.questions.first {
-                        Text("Bắt đầu: \(first.stem.prefix(42))…")
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.vertical, 6)
-                if variant.id != variants.last?.id { Divider() }
-            }
-            Text("Các mã đang được giữ trong bộ nhớ của phiên làm việc này; chưa gửi dữ liệu ra ngoài máy.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .padding(24)
-        .background(.background, in: RoundedRectangle(cornerRadius: 18))
-    }
-
-    private var rulesCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label("Tùy chọn trộn", systemImage: "slider.horizontal.3")
-                .font(.title2.weight(.semibold))
-            Toggle("Giữ nguyên vị trí các phần trong đề", isOn: $keepPartOrder)
-            Text("Quy tắc cho từng phần")
-                .font(.headline)
-            MixRulePicker(title: "Phần I – nhiều phương án", value: $part1Rule)
-            MixRulePicker(title: "Phần II – đúng / sai", value: $part2Rule)
-            MixRulePicker(title: "Phần III – trả lời ngắn", value: $part3Rule)
-            MixRulePicker(title: "Phần IV – tự luận", value: $part4Rule)
-            Text("0: không trộn   •   1: trộn câu, giữ đáp án   •   2: trộn đáp án, giữ câu   •   3: trộn cả câu và đáp án")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .padding(24)
-        .background(.background, in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var codeStartInput: some View {
@@ -506,7 +382,7 @@ struct MixerWorkspaceView: View {
 
     private var guideCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Quy trình MMix", systemImage: "arrow.right.circle")
+            Label("Quy trình DTMix", systemImage: "arrow.right.circle")
                 .font(.title2.weight(.semibold))
             Text("1. Chọn đề Word  →  2. Kiểm tra số câu  →  3. Chọn số mã  →  4. Xuất đề và đáp án")
                 .foregroundStyle(.secondary)
@@ -542,28 +418,49 @@ struct MixerWorkspaceView: View {
         }
     }
 
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            guard let url else { return }
+            DispatchQueue.main.async { loadAsync(url: url) }
+        }
+        return true
+    }
+
     private func loadAsync(url: URL) {
         guard url.pathExtension.lowercased() == "docx" else {
-            errorMessage = "MMix hiện đọc file .docx. Thầy hãy mở file .doc bằng Word rồi chọn Save As → Word Document (.docx)."
+            errorMessage = "DTMix hiện đọc file .docx. Thầy hãy mở file .doc bằng Word rồi chọn Save As → Word Document (.docx)."
             return
         }
+        loadTask?.cancel()
+        loadGeneration += 1
+        let expectedGen = loadGeneration
         isLoading = true
         message = "Đang nạp file \(url.lastPathComponent)..."
 
-        Task.detached(priority: .userInitiated) {
+        loadTask = Task.detached(priority: .userInitiated) {
             do {
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
-                if FileManager.default.isUbiquitousItem(at: url) {
-                    try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-                }
                 let localSourceURL = try Self.makeLocalWorkingCopy(of: url)
+                try Task.checkCancellation()
                 let result = try WordImportService.parse(url: localSourceURL)
+                try Task.checkCancellation()
 
                 await MainActor.run {
+                    guard expectedGen == self.loadGeneration else {
+                        try? FileManager.default.removeItem(at: localSourceURL.deletingLastPathComponent())
+                        return
+                    }
+                    MMixAppState.shared.cleanupWorkingDirectory()
+                    MMixAppState.shared.activeWorkingDirectory = localSourceURL.deletingLastPathComponent()
                     self.sourceURL = localSourceURL
+                    self.originalSourceURL = url
                     self.sourceName = url.lastPathComponent
                     self.drafts = result.drafts
+                    let part3Drafts = result.drafts.filter { $0.part == "Phần III" }
+                    let isPart3Essay = !part3Drafts.isEmpty && part3Drafts.allSatisfy { $0.type == .essay }
+                    self.part3Rule = isPart3Essay ? 0 : 3
                     if !result.info.school.isEmpty { self.schoolName = result.info.school }
                     if !result.info.group.isEmpty { self.groupName = result.info.group }
                     if !result.info.title.isEmpty { self.examTitle = result.info.title }
@@ -572,12 +469,15 @@ struct MixerWorkspaceView: View {
                     if !result.info.academicYear.isEmpty { self.academicYear = result.info.academicYear }
                     if !result.info.durationMinutes.isEmpty { self.durationText = result.info.durationMinutes }
                     self.variants = []
-                    self.variantCount = 0
                     self.message = result.drafts.isEmpty ? "Không nhận diện được câu hỏi." : "Đã đọc xong. Thầy kiểm tra thống kê bên dưới."
                     self.isLoading = false
                 }
+            } catch is CancellationError {
+                // Superseded by a newer file load
             } catch {
                 await MainActor.run {
+                    guard expectedGen == self.loadGeneration else { return }
+                    self.errorAlertTitle = "Không thể đọc file"
                     self.errorMessage = error.localizedDescription
                     self.isLoading = false
                 }
@@ -589,10 +489,22 @@ struct MixerWorkspaceView: View {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MMixSource-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let destination = directory.appendingPathComponent(source.lastPathComponent)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try? FileManager.default.removeItem(at: destination)
+
+        var coordinatorError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinatorError) { coordinatedURL in
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try? FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.copyItem(at: coordinatedURL, to: destination)
+            } catch {
+                copyError = error
+            }
         }
-        try FileManager.default.copyItem(at: source, to: destination)
+        if let copyError { throw copyError }
+        if let coordinatorError { throw coordinatorError }
         return destination
     }
 
@@ -604,7 +516,6 @@ struct MixerWorkspaceView: View {
             keepPartOrder: keepPartOrder,
             rules: ["Phần I": part1Rule, "Phần II": part2Rule, "Phần III": part3Rule, "Phần IV": part4Rule]
         )
-        variantCount = variants.count
     }
 
     private func updateVariantsIfGenerated() {
@@ -613,47 +524,165 @@ struct MixerWorkspaceView: View {
         }
     }
 
+    private func syncVariantEdits(from oldDraft: ImportedQuestionDraft, to updated: ImportedQuestionDraft) {
+        guard !variants.isEmpty else { return }
+        let structureChanged = oldDraft.type != updated.type ||
+            oldDraft.part != updated.part ||
+            oldDraft.number != updated.number ||
+            oldDraft.options.count != updated.options.count ||
+            oldDraft.assertions.count != updated.assertions.count
+        if structureChanged {
+            createVariants()
+            return
+        }
+
+        let optionLabels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"]
+        let assertionLabels = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+
+        for vIdx in variants.indices {
+            for qIdx in variants[vIdx].questions.indices {
+                guard variantMatchesDraft(variants[vIdx].questions[qIdx], draft: updated) else { continue }
+                variants[vIdx].questions[qIdx].stem = updated.stem
+                variants[vIdx].questions[qIdx].hasContentEdits = updated.hasContentEdits
+                variants[vIdx].questions[qIdx].hasStemEdits = updated.hasStemEdits
+                if updated.type == .multipleChoice {
+                    let reordered = variants[vIdx].questions[qIdx].sourceOptionIndices.compactMap {
+                        updated.options.indices.contains($0) ? updated.options[$0] : nil
+                    }
+                    if reordered.count == updated.options.count {
+                        variants[vIdx].questions[qIdx].options = MixingEngine.relabel(reordered, labels: optionLabels, separator: ". ")
+                    }
+                } else if updated.type == .trueFalse {
+                    let reordered = variants[vIdx].questions[qIdx].sourceAssertionIndices.compactMap {
+                        updated.assertions.indices.contains($0) ? updated.assertions[$0] : nil
+                    }
+                    if reordered.count == updated.assertions.count {
+                        variants[vIdx].questions[qIdx].assertions = MixingEngine.relabel(reordered, labels: assertionLabels, separator: ") ")
+                    }
+                }
+            }
+        }
+        syncVariantAnswer(for: updated)
+    }
+
+    private func variantMatchesDraft(_ q: MixedQuestion, draft: ImportedQuestionDraft) -> Bool {
+        if let draftID = q.sourceDraftID {
+            return draftID == draft.id
+        }
+        let matchesByOrder = draft.sourceOrderInPart >= 0 && q.sourcePart == draft.sourcePart && q.sourceOrderInPart == draft.sourceOrderInPart && q.sourceNumber == draft.number
+        let matchesByNumber = draft.sourceOrderInPart < 0 && q.part == draft.part && q.sourceNumber == draft.number
+        return matchesByOrder || matchesByNumber
+    }
+
+    private func syncVariantAnswer(for draft: ImportedQuestionDraft) {
+        guard !variants.isEmpty else { return }
+        let optionLabels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"]
+        let assertionLabels = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+
+        for vIdx in variants.indices {
+            for qIdx in variants[vIdx].questions.indices {
+                let q = variants[vIdx].questions[qIdx]
+                guard variantMatchesDraft(q, draft: draft) else { continue }
+
+                switch draft.type {
+                case .multipleChoice:
+                    let origAns = draft.answerText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let origIdx = draft.options.indices.first(where: {
+                        MixingEngine.optionLabel(in: draft.options[$0]) == origAns
+                    }) ?? optionLabels.firstIndex(of: origAns).flatMap { draft.options.indices.contains($0) ? $0 : nil }
+                    if let origIdx, let newIdx = q.sourceOptionIndices.firstIndex(of: origIdx), optionLabels.indices.contains(newIdx) {
+                        variants[vIdx].questions[qIdx].answerText = optionLabels[newIdx]
+                    } else {
+                        variants[vIdx].questions[qIdx].answerText = origAns
+                    }
+                case .trueFalse:
+                    let origSet = Set(draft.answerText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                    var origCorrectIndices = Set<Int>()
+                    for (idx, assertion) in draft.assertions.enumerated() {
+                        let lbl = MixingEngine.assertionLabel(in: assertion) ?? (assertionLabels.indices.contains(idx) ? assertionLabels[idx] : "")
+                        if origSet.contains(lbl) {
+                            origCorrectIndices.insert(idx)
+                        }
+                    }
+                    variants[vIdx].questions[qIdx].answerText = q.sourceAssertionIndices.enumerated().compactMap { newIdx, origIdx in
+                        guard origCorrectIndices.contains(origIdx), assertionLabels.indices.contains(newIdx) else { return nil }
+                        return assertionLabels[newIdx]
+                    }.joined(separator: ", ")
+                case .shortAnswer, .essay:
+                    variants[vIdx].questions[qIdx].answerText = draft.answerText
+                }
+            }
+        }
+    }
+
     private var exportInfo: ExamExportInfo {
-        ExamExportInfo(title: examTitle, school: schoolName, group: groupName, subject: subjectName, grade: gradeName, academicYear: academicYear, durationMinutes: durationText)
+        ExamExportInfo(
+            title: examTitle,
+            school: schoolName,
+            group: groupName,
+            subject: subjectName,
+            grade: gradeName,
+            academicYear: academicYear,
+            durationMinutes: durationText,
+            pageFitMode: fitFourA4Pages ? .fit4A4Pages : .preserveTemplate
+        )
     }
 
     private func exportPackageZip() {
-        MixerExportService.chooseAndExportPackage(
-            variants: variants,
-            sourceName: sourceName,
-            sourceURL: sourceURL,
-            info: exportInfo,
-            asZip: true
-        ) { url in
-            lastExportURL = url
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            exportResult = ExportResultInfo(
-                title: "Xuất gói đề thi thành công!",
-                fileURL: url,
-                isZip: true,
-                isFolder: false,
-                variantCount: variants.count,
-                message: "Đã tạo file nén \(url.lastPathComponent) chứa \(variants.count) mã đề Word riêng lẻ, 1 file đề gộp tất cả các mã đề, bảng đáp án Excel và mã QR TNMaker."
-            )
-            message = "Đã xuất gói đề thi: \(url.lastPathComponent)"
-        }
-    }
-}
+        guard !isLoading else { return }
+        guard let destinationURL = MixerExportService.choosePackageDestination(asZip: true) else { return }
 
-private struct CountTile: View {
-    let title: String
-    let value: Int
-    let subtitle: String
+        let snapshotVariants = variants
+        let snapshotSourceName = sourceName
+        let snapshotSourceURL = sourceURL
+        let snapshotInfo = exportInfo
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.headline)
-            Text("\(value)").font(.system(size: 28, weight: .bold))
-            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        isLoading = true
+        message = "Đang xuất gói đề thi (\(snapshotVariants.count) mã đề)..."
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let result = try MixerExportService.exportPackageWithReport(
+                    variants: snapshotVariants,
+                    sourceName: snapshotSourceName,
+                    sourceURL: snapshotSourceURL,
+                    info: snapshotInfo,
+                    asZip: true,
+                    to: destinationURL
+                )
+                let url = result.url
+                let summary = result.summary
+                await MainActor.run {
+                    self.isLoading = false
+                    self.lastExportURL = url
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    let exceeding = summary.exceedingFourPagesCodes
+                    let fontSummary = summary.layoutMode == .fit4A4Pages
+                        ? " Bố cục A4 dọc, cỡ chữ thống nhất \(summary.chosenFontSizePt) pt."
+                        : ""
+                    let overflowSummary = exceeding.isEmpty
+                        ? ""
+                        : " Cảnh báo: mã đề \(exceeding.map(String.init).joined(separator: ", ")) ước tính vẫn vượt quá 4 trang A4 dù đã thu gọn tối đa an toàn."
+                    self.exportResult = ExportResultInfo(
+                        title: "Xuất gói đề thi thành công!",
+                        fileURL: url,
+                        isZip: true,
+                        isFolder: false,
+                        variantCount: snapshotVariants.count,
+                        message: "Đã tạo file nén \(url.lastPathComponent) chứa \(snapshotVariants.count) mã đề Word riêng lẻ, 1 file đề gộp tất cả các mã đề, bảng đáp án Excel và mã QR TNMaker.\(fontSummary)",
+                        layoutSummary: summary
+                    )
+                    self.message = "Đã xuất gói đề thi: \(url.lastPathComponent)\(fontSummary)\(overflowSummary)"
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoading = false
+                    self.errorAlertTitle = "Không thể xuất gói đề thi"
+                    self.errorMessage = error.localizedDescription
+                    self.message = "Xuất gói đề thi thất bại."
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -690,7 +719,7 @@ private struct HelpView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(MMixTheme.coral)
             }
-            Text("• MMix chạy hoàn toàn trên máy, không cần Internet.\n• Mỗi câu bắt đầu bằng “Câu 1.”, “Câu 2.”…; đề tiếng Anh có thể dùng “Question 1.”.\n• Phần I dùng A., B., C., D.\n• Phần II dùng a), b), c), d); đáp án đúng nên được gạch chân.\n• Phần III dùng chữ in hoa + dấu chấm, ví dụ “A. 22,4”; không thêm đơn vị hay sai số.\n• Có thể đặt thẻ <g0>, <g1>, <g2>, <g3> để quy định cách trộn; thêm # để giữ nguyên vị trí phần.\n• Đáp án có thể ghi sau câu dưới dạng “Đáp án: A” hoặc “ĐA: A”.")
+            Text("• DTMix chạy hoàn toàn trên máy, không cần Internet.\n• Mỗi câu bắt đầu bằng “Câu 1.”, “Câu 2.”…; đề tiếng Anh có thể dùng “Question 1.”.\n• Phần I dùng A., B., C., D.\n• Phần II dùng a), b), c), d); đáp án đúng nên được gạch chân.\n• Phần III dùng chữ in hoa + dấu chấm, ví dụ “A. 22,4”; không thêm đơn vị hay sai số.\n• Có thể đặt thẻ <g0>, <g1>, <g2>, <g3> để quy định cách trộn; thêm # để giữ nguyên vị trí phần.\n• Đáp án có thể ghi sau câu dưới dạng “Đáp án: A” hoặc “ĐA: A”.")
             Spacer()
             HStack {
                 Spacer()
@@ -706,7 +735,10 @@ private struct HelpView: View {
 private struct ExamPreviewPane: View {
     @Binding var drafts: [ImportedQuestionDraft]
     let sourceURL: URL?
+    let originalSourceURL: URL?
     var onDraftsChanged: (() -> Void)? = nil
+    var onDraftEdited: ((ImportedQuestionDraft, ImportedQuestionDraft) -> Void)? = nil
+    var onDraftAnswerUpdated: ((ImportedQuestionDraft) -> Void)? = nil
 
     @State private var editingDraft: ImportedQuestionDraft?
     @State private var showQuickLook = false
@@ -763,7 +795,7 @@ private struct ExamPreviewPane: View {
                             .controlSize(.small)
 
                             Button {
-                                NSWorkspace.shared.open(sourceURL)
+                                NSWorkspace.shared.open(originalSourceURL ?? sourceURL)
                             } label: {
                                 Label("Mở bằng Word", systemImage: "arrow.up.forward.app")
                             }
@@ -785,7 +817,7 @@ private struct ExamPreviewPane: View {
                     .background(.white, in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                ForEach(groups, id: \.0) { group in
                     VStack(alignment: .leading, spacing: 12) {
                         Text(group.0)
                             .font(.headline)
@@ -821,14 +853,24 @@ private struct ExamPreviewPane: View {
                 draft: draftToEdit,
                 onSave: { updated in
                     if let idx = drafts.firstIndex(where: { $0.id == updated.id }) {
+                        let oldDraft = drafts[idx]
                         drafts[idx] = updated
-                        onDraftsChanged?()
+                        if updated.hasContentEdits {
+                            if let onDraftEdited {
+                                onDraftEdited(oldDraft, updated)
+                            } else {
+                                onDraftsChanged?()
+                            }
+                        } else {
+                            onDraftAnswerUpdated?(updated)
+                        }
                     }
                 },
                 onSplit: { q1, q2 in
                     if let idx = drafts.firstIndex(where: { $0.id == q1.id }) {
                         drafts[idx] = q1
                         drafts.insert(q2, at: idx + 1)
+                        renumberDrafts(inPart: q1.part)
                         onDraftsChanged?()
                     }
                 }
@@ -839,7 +881,7 @@ private struct ExamPreviewPane: View {
     private func updateDraftAnswer(id: UUID, answer: String) {
         if let idx = drafts.firstIndex(where: { $0.id == id }) {
             drafts[idx].answerText = answer
-            onDraftsChanged?()
+            onDraftAnswerUpdated?(drafts[idx])
         }
     }
 
@@ -852,7 +894,7 @@ private struct ExamPreviewPane: View {
                 set.insert(label.lowercased())
             }
             drafts[idx].answerText = set.sorted().joined(separator: ", ")
-            onDraftsChanged?()
+            onDraftAnswerUpdated?(drafts[idx])
         }
     }
 
@@ -861,7 +903,16 @@ private struct ExamPreviewPane: View {
            let (q1, q2) = drafts[idx].splitIfMultiple() {
             drafts[idx] = q1
             drafts.insert(q2, at: idx + 1)
+            renumberDrafts(inPart: q1.part)
             onDraftsChanged?()
+        }
+    }
+
+    private func renumberDrafts(inPart part: String) {
+        var next = 1
+        for i in drafts.indices where drafts[i].part == part {
+            drafts[i].number = next
+            next += 1
         }
     }
 }
@@ -1007,7 +1058,14 @@ private struct DraftQuestionCard: View {
                     }
                 }
                 .onAppear { shortAnswerText = draft.answerText }
-                .onChange(of: draft.answerText) { _, newVal in shortAnswerText = newVal }
+                .onChange(of: draft.answerText) { _, newVal in
+                    if shortAnswerText != newVal { shortAnswerText = newVal }
+                }
+                .onChange(of: shortAnswerText) { _, newVal in
+                    if newVal != draft.answerText {
+                        onUpdateShortAnswer(newVal)
+                    }
+                }
             } else if draft.type == .essay {
                 // Essay (Tự luận): Stem already contains the problem description and sub-questions.
                 EmptyView()
@@ -1040,9 +1098,8 @@ private struct DraftQuestionCard: View {
     }
 
     private func optionLetter(for option: String, index: Int) -> String {
-        let trimmed = option.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let first = trimmed.first, ["A", "B", "C", "D"].contains(String(first).uppercased()) {
-            return String(first).uppercased()
+        if let label = MixingEngine.optionLabel(in: option), ["A", "B", "C", "D"].contains(label) {
+            return label
         }
         let labels = ["A", "B", "C", "D"]
         return labels.indices.contains(index) ? labels[index] : "A"
@@ -1062,6 +1119,7 @@ struct ExportResultInfo: Identifiable {
     let isFolder: Bool
     let variantCount: Int
     let message: String
+    var layoutSummary: DocxExportLayoutSummary? = nil
 }
 
 struct ExportSuccessModal: View {
@@ -1081,6 +1139,19 @@ struct ExportSuccessModal: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+            }
+
+            if let summary = info.layoutSummary, !summary.exceedingFourPagesCodes.isEmpty {
+                let codeList = summary.exceedingFourPagesCodes.map(String.init).joined(separator: ", ")
+                Label(
+                    "Mã đề vượt 4 trang A4 (giữ nguyên toàn bộ nội dung ở cỡ chữ \(summary.chosenFontSizePt) pt): \(codeList)",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
 
             VStack(alignment: .leading, spacing: 12) {
@@ -1114,7 +1185,12 @@ struct ExportSuccessModal: View {
                         Label("1 file bảng đáp án Excel (Đáp án.xlsx)", systemImage: "tablecells.fill")
                             .font(.caption)
                             .foregroundStyle(.primary)
-                        Label("Mã QR chấm thi TNMaker (QRCode_TNMaker.png)", systemImage: "qrcode")
+                        Label(
+                            info.variantCount > 24
+                                ? "Mã QR chấm thi TNMaker (QRCode_TNMaker_1.png, ...)"
+                                : "Mã QR chấm thi TNMaker (QRCode_TNMaker.png)",
+                            systemImage: "qrcode"
+                        )
                             .font(.caption)
                             .foregroundStyle(.primary)
                     }

@@ -215,7 +215,7 @@ struct ExamDetailView: View {
                 }
             }
             ForEach(exam.matrixCells.sorted(by: { $0.topic < $1.topic })) { cell in
-                let selected = exam.examQuestions.filter { $0.question?.id != nil && matches($0.question!, cell: cell) }
+                let selected = exam.examQuestions.filter { $0.partRawValue == cell.partRawValue && $0.question?.id != nil && matches($0.question!, cell: cell) }
                 let candidates = questions.filter { question in
                     matches(question, cell: cell) && !exam.examQuestions.contains(where: { examQuestion in examQuestion.question?.id == question.id })
                 }
@@ -226,7 +226,21 @@ struct ExamDetailView: View {
                         Spacer()
                         Text("Có thể chọn: \(candidates.count)").foregroundStyle(.secondary)
                     }
-                    ForEach(candidates.prefix(max(0, cell.requiredCount - selected.count))) { question in
+                    ForEach(selected) { examQuestion in
+                        HStack {
+                            Text(examQuestion.question?.code ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Text(examQuestion.question?.stem ?? "").lineLimit(1)
+                            Spacer()
+                            if exam.statusRawValue != "Đã khóa" {
+                                Button("Bỏ", systemImage: "minus.circle") {
+                                    remove(examQuestion)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    ForEach(candidates) { question in
                         HStack {
                             Text(question.code).font(.caption.monospaced()).foregroundStyle(.secondary)
                             Text(question.stem).lineLimit(2)
@@ -261,10 +275,23 @@ struct ExamDetailView: View {
         }
         item.exam = exam
         exam.examQuestions.append(item)
+        exam.totalPoints = exam.examQuestions.reduce(0) { $0 + $1.points }
         question.usageCount += 1
         question.lastUsedAt = .now
         try? modelContext.save()
         message = "Đã thêm \(question.code) vào đề gốc."
+    }
+
+    private func remove(_ item: ExamQuestion) {
+        guard exam.statusRawValue != "Đã khóa" else { return }
+        exam.examQuestions.removeAll { $0.id == item.id }
+        for (idx, eq) in exam.examQuestions.sorted(by: { $0.position < $1.position }).enumerated() {
+            eq.position = idx + 1
+        }
+        exam.totalPoints = exam.examQuestions.reduce(0) { $0 + $1.points }
+        modelContext.delete(item)
+        try? modelContext.save()
+        message = "Đã gỡ câu khỏi đề gốc."
     }
 }
 

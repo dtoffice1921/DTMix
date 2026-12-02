@@ -20,17 +20,25 @@ struct QuestionExportService {
         let packageDirectory = fileManager.temporaryDirectory.appendingPathComponent("MMixDocx-\(UUID().uuidString)")
         try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("_rels"), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("word/_rels"), withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: packageDirectory) }
         if !question.mediaAssets.isEmpty {
             try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("word/media"), withIntermediateDirectories: true)
         }
 
         let assets = question.mediaAssets.sorted { $0.orderIndex < $1.orderIndex }
+        var mediaNames: [String] = []
+        var usedMediaNames = Set<String>()
+        for (idx, asset) in assets.enumerated() {
+            let baseName = URL(fileURLWithPath: asset.relativePath).lastPathComponent
+            let uniqueName = usedMediaNames.insert(baseName).inserted ? baseName : "asset-\(idx + 1)-\(baseName)"
+            mediaNames.append(uniqueName)
+        }
 
         let files: [String: String] = [
             "[Content_Types].xml": contentTypesXML,
             "_rels/.rels": rootRelationshipsXML,
-            "word/document.xml": documentXML(for: question, includeAnswerKey: includeAnswerKey, assets: assets),
-            "word/_rels/document.xml.rels": documentRelationshipsXML(for: assets)
+            "word/document.xml": documentXML(for: question, includeAnswerKey: includeAnswerKey, mediaNames: mediaNames),
+            "word/_rels/document.xml.rels": documentRelationshipsXML(for: mediaNames)
         ]
 
         for (relativePath, content) in files {
@@ -40,9 +48,8 @@ struct QuestionExportService {
             try data.write(to: destination, options: .atomic)
         }
 
-        for asset in assets {
+        for (asset, fileName) in zip(assets, mediaNames) {
             let source = URL(fileURLWithPath: asset.relativePath)
-            let fileName = source.lastPathComponent
             guard fileManager.fileExists(atPath: source.path) else { continue }
             try fileManager.copyItem(at: source, to: packageDirectory.appendingPathComponent("word/media/\(fileName)"))
         }
@@ -54,39 +61,27 @@ struct QuestionExportService {
         zip.currentDirectoryURL = packageDirectory
         try zip.run()
         zip.waitUntilExit()
-        try? fileManager.removeItem(at: packageDirectory)
         guard zip.terminationStatus == 0, fileManager.fileExists(atPath: outputURL.path) else {
             throw QuestionExportError.cannotCreatePackage
         }
     }
 
     static func exportPDF(question: Question, includeAnswerKey: Bool, to outputURL: URL) throws {
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 612, height: 760))
-        textView.isEditable = false
-        textView.drawsBackground = true
-        textView.backgroundColor = .white
-        textView.textContainerInset = NSSize(width: 42, height: 42)
-        textView.textStorage?.setAttributedString(attributedText(for: question, includeAnswerKey: includeAnswerKey))
-        let data = textView.dataWithPDF(inside: textView.bounds)
-        try data.write(to: outputURL, options: .atomic)
+        try writePaginatedPDF(attributedText(for: question, includeAnswerKey: includeAnswerKey), to: outputURL)
     }
 
     static func exportExamPDF(exam: Exam, variants: [[ExamQuestion]]? = nil, includeAnswerKey: Bool, to outputURL: URL) throws {
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 612, height: 792))
-        textView.isEditable = false
-        textView.drawsBackground = true
-        textView.backgroundColor = .white
-        textView.textContainerInset = NSSize(width: 42, height: 42)
         let questions = variants?.first ?? exam.examQuestions.sorted { $0.position < $1.position }
         let content = NSMutableAttributedString(string: "\(exam.title)\nKhối \(exam.grade) · \(exam.academicYear)\n\n", attributes: [.font: NSFont.boldSystemFont(ofSize: 14), .foregroundColor: NSColor.black])
         var currentPart = ""
-        for item in questions {
+        for (index, item) in questions.enumerated() {
             if item.partRawValue != currentPart {
                 currentPart = item.partRawValue
                 content.append(NSAttributedString(string: "\n\(currentPart)\n", attributes: [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.black]))
             }
             guard let question = item.question else { continue }
-            content.append(NSAttributedString(string: "\(item.position). \(question.stem)\n", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.black]))
+            let displayNumber = variants == nil ? item.position : (index + 1)
+            content.append(NSAttributedString(string: "\(displayNumber). \(question.stem)\n", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.black]))
             for asset in question.mediaAssets.sorted(by: { $0.orderIndex < $1.orderIndex }) {
                 if let image = NSImage(contentsOfFile: asset.relativePath) {
                     let attachment = NSTextAttachment()
@@ -115,9 +110,43 @@ struct QuestionExportService {
             }
             content.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 12)]))
         }
-        textView.textStorage?.setAttributedString(content)
-        let data = textView.dataWithPDF(inside: textView.bounds)
-        try data.write(to: outputURL, options: .atomic)
+        try writePaginatedPDF(content, to: outputURL)
+    }
+
+    private static func writePaginatedPDF(_ attributedString: NSAttributedString, to outputURL: URL) throws {
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
+        printInfo.paperSize = NSSize(width: 595, height: 842)
+        printInfo.topMargin = 42
+        printInfo.bottomMargin = 42
+        printInfo.leftMargin = 42
+        printInfo.rightMargin = 42
+        printInfo.horizontalPagination = .fit
+        printInfo.verticalPagination = .automatic
+
+        let contentWidth = max(200, printInfo.paperSize.width - printInfo.leftMargin - printInfo.rightMargin)
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: contentWidth, height: 100))
+        textView.isEditable = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.drawsBackground = true
+        textView.backgroundColor = .white
+        textView.textContainerInset = .zero
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        textView.textStorage?.setAttributedString(attributedString)
+        if let container = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: container)
+        }
+        textView.sizeToFit()
+
+        let pdfData = NSMutableData()
+        let operation = NSPrintOperation.pdfOperation(with: textView, inside: textView.bounds, to: pdfData, printInfo: printInfo)
+        operation.showsPrintPanel = false
+        operation.showsProgressPanel = false
+        guard operation.run(), pdfData.length > 0 else {
+            throw QuestionExportError.cannotWriteFile
+        }
+        try (pdfData as Data).write(to: outputURL, options: .atomic)
     }
 
     static func exportExamDocx(exam: Exam, questions: [ExamQuestion]? = nil, includeAnswerKey: Bool, to outputURL: URL) throws {
@@ -125,24 +154,25 @@ struct QuestionExportService {
         let packageDirectory = fileManager.temporaryDirectory.appendingPathComponent("MMixExamDocx-\(UUID().uuidString)")
         try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("_rels"), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("word/_rels"), withIntermediateDirectories: true)
-        let ordered = (questions ?? exam.examQuestions).sorted { $0.position < $1.position }
-        var media: [(name: String, source: URL)] = []
-        for item in ordered {
+        defer { try? fileManager.removeItem(at: packageDirectory) }
+        let ordered = questions ?? exam.examQuestions.sorted { $0.position < $1.position }
+        var media: [(itemID: UUID, name: String, source: URL)] = []
+        for (index, item) in ordered.enumerated() {
             guard let question = item.question else { continue }
             for asset in question.mediaAssets.sorted(by: { $0.orderIndex < $1.orderIndex }) {
                 let source = URL(fileURLWithPath: asset.relativePath)
                 if fileManager.fileExists(atPath: source.path) {
-                    media.append(("q\(item.position)-\(media.count)-\(source.lastPathComponent)", source))
+                    media.append((item.id, "q\(index + 1)-\(media.count)-\(source.lastPathComponent)", source))
                 }
             }
         }
         if !media.isEmpty { try fileManager.createDirectory(at: packageDirectory.appendingPathComponent("word/media"), withIntermediateDirectories: true) }
-        let xml = examDocumentXML(exam: exam, questions: ordered, includeAnswerKey: includeAnswerKey, media: media)
+        let xml = examDocumentXML(exam: exam, questions: ordered, includeAnswerKey: includeAnswerKey, media: media, preservePassedOrder: questions != nil)
         let files: [String: String] = [
             "[Content_Types].xml": contentTypesXML,
             "_rels/.rels": rootRelationshipsXML,
             "word/document.xml": xml,
-            "word/_rels/document.xml.rels": examRelationshipsXML(media: media)
+            "word/_rels/document.xml.rels": examRelationshipsXML(media: media.map { ($0.name, $0.source) })
         ]
         for (path, content) in files {
             let destination = packageDirectory.appendingPathComponent(path)
@@ -156,21 +186,21 @@ struct QuestionExportService {
         zip.arguments = ["-qr", outputURL.path, "."]
         zip.currentDirectoryURL = packageDirectory
         try zip.run(); zip.waitUntilExit()
-        try? fileManager.removeItem(at: packageDirectory)
         guard zip.terminationStatus == 0, fileManager.fileExists(atPath: outputURL.path) else { throw QuestionExportError.cannotCreatePackage }
     }
 
-    private static func examDocumentXML(exam: Exam, questions: [ExamQuestion], includeAnswerKey: Bool, media: [(name: String, source: URL)]) -> String {
+    private static func examDocumentXML(exam: Exam, questions: [ExamQuestion], includeAnswerKey: Bool, media: [(itemID: UUID, name: String, source: URL)], preservePassedOrder: Bool) -> String {
         var body = [paragraph(text: exam.title), paragraph(text: "Khối \(exam.grade) · \(exam.academicYear)")]
         var currentPart = ""
-        for item in questions {
+        for (index, item) in questions.enumerated() {
             if item.partRawValue != currentPart { currentPart = item.partRawValue; body.append(paragraph(text: currentPart)) }
             guard let question = item.question else { continue }
-            body.append(paragraph(text: "\(item.position). \(question.stem)"))
-            let questionMedia = media.filter { $0.name.hasPrefix("q\(item.position)-") }
+            let displayNumber = preservePassedOrder ? (index + 1) : item.position
+            body.append(paragraph(text: "\(displayNumber). \(question.stem)"))
+            let questionMedia = media.filter { $0.itemID == item.id }
             for itemMedia in questionMedia {
-                guard let index = media.firstIndex(where: { $0.name == itemMedia.name }) else { continue }
-                body.append(imageParagraph(fileName: itemMedia.name, relationshipID: "rId\(index + 1)", drawingID: index + 1))
+                guard let mediaIndex = media.firstIndex(where: { $0.name == itemMedia.name }) else { continue }
+                body.append(imageParagraph(fileName: itemMedia.name, relationshipID: "rId\(mediaIndex + 1)", drawingID: mediaIndex + 1))
             }
             switch question.type {
             case .multipleChoice:
@@ -191,11 +221,11 @@ struct QuestionExportService {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\(entries)</Relationships>"
     }
 
-    private static func documentXML(for question: Question, includeAnswerKey: Bool, assets: [MediaAsset]) -> String {
+    private static func documentXML(for question: Question, includeAnswerKey: Bool, mediaNames: [String]) -> String {
         var paragraphs: [String] = []
         paragraphs.append(paragraph(text: question.stem))
-        for (index, asset) in assets.enumerated() {
-            paragraphs.append(imageParagraph(fileName: URL(fileURLWithPath: asset.relativePath).lastPathComponent, relationshipID: "rId\(index + 1)", drawingID: index + 1))
+        for (index, fileName) in mediaNames.enumerated() {
+            paragraphs.append(imageParagraph(fileName: fileName, relationshipID: "rId\(index + 1)", drawingID: index + 1))
         }
 
         switch question.type {
@@ -273,9 +303,9 @@ struct QuestionExportService {
 
     private static let rootRelationshipsXML = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
 
-    private static func documentRelationshipsXML(for assets: [MediaAsset]) -> String {
-        let relationships = assets.enumerated().map { index, asset in
-            let fileName = xmlEscape(URL(fileURLWithPath: asset.relativePath).lastPathComponent)
+    private static func documentRelationshipsXML(for mediaNames: [String]) -> String {
+        let relationships = mediaNames.enumerated().map { index, name in
+            let fileName = xmlEscape(name)
             return "<Relationship Id=\"rId\(index + 1)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/\(fileName)\"/>"
         }.joined()
         return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\(relationships)</Relationships>"
