@@ -1,0 +1,496 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import JSZip from "jszip";
+import sax from "sax";
+import { makeVariants, partRank } from "../core/mixingEngine";
+import {
+  defaultExamInfo,
+  exportPackageWithReport,
+  exportTemplateDocxWithReport,
+} from "../core/mixerExportService";
+import { getDraftWarning, type ImportedQuestionDraft } from "../core/types";
+import {
+  hasMultipleQuestions,
+  parseDocxBuffer,
+  splitIfMultiple,
+} from "../core/wordImportService";
+import {
+  buildTNMakerJSON,
+  exportAnswerXLSXBuffer,
+  generateTNMakerQRCodes,
+  makeTNMakerAnswerString,
+} from "../core/xlsxQrExport";
+
+async function buildDocxBufferFromBodyXML(bodyInnerXml: string): Promise<Buffer> {
+  const docXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    ${bodyInnerXml}
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="1134" w:header="450" w:footer="450" w:gutter="0"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+  const zip = new JSZip();
+  zip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  zip.file("word/document.xml", docXML);
+  zip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`
+  );
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+
+function p(runsXml: string, extraPpr = ""): string {
+  const ppr = extraPpr ? `<w:pPr>${extraPpr}</w:pPr>` : "";
+  return `<w:p>${ppr}${runsXml}</w:p>`;
+}
+
+function r(text: string, opts?: { bold?: boolean; underline?: boolean; red?: boolean }): string {
+  const rprParts: string[] = [];
+  if (opts?.bold) rprParts.push("<w:b/>");
+  if (opts?.underline) rprParts.push('<w:u w:val="single"/>');
+  if (opts?.red) rprParts.push('<w:color w:val="FF0000"/>');
+  const rpr = rprParts.length > 0 ? `<w:rPr>${rprParts.join("")}</w:rPr>` : "";
+  const escaped = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return `<w:r>${rpr}<w:t xml:space="preserve">${escaped}</w:t></w:r>`;
+}
+
+function assertValidXml(xmlString: string): void {
+  const parser = sax.parser(true);
+  let parseError: Error | null = null;
+  parser.onerror = (err) => {
+    parseError = err;
+  };
+  parser.write(xmlString).close();
+  assert.equal(parseError, null, `Invalid XML: ${parseError ? String(parseError) : ""}`);
+}
+
+function buildSampleExamBodyXML(): string {
+  return [
+    p(r("TRƯỜNG THPT PHÚ TÂN", { bold: true })),
+    p(r("TỔ VẬT LÍ - CÔNG NGHỆ")),
+    p(r("ĐỀ KIỂM TRA GIỮA KỲ I NĂM HỌC 2026 - 2027")),
+    p(r("MÔN: Vật lí 12   THỜI GIAN: 45 PHÚT")),
+    p(r("Mã đề: 101")),
+    p(r("PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn.", { bold: true })),
+    p(r("Câu 1: Đơn vị của tần số dao động điều hòa là gì?")),
+    p(r("A. Mét (m)   ") + r("B.", { underline: true }) + r(" Hertz (Hz)   C. Giây (s)   D. Radian (rad)")),
+    p(r("Câu 2: Trong công thức v = ±ω√(A² − x²), đại lượng ω là:")),
+    p(
+      `${r("A.", { red: true })} ${r("Tần số góc.")}` +
+        `</w:p><w:p>${r("B. Chu kỳ dao động.")}` +
+        `</w:p><w:p>${r("C. Biên độ.")}` +
+        `</w:p><w:p>${r("D. Pha ban đầu.")}`.replace(/<\/w:p><w:p>/g, "")
+    ),
+    p(r("Câu 3: Biểu thức công thức ") + '<m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath>'),
+    p(r("A. E = m + c   B. ") + r("C. E = mc²", { underline: true }) + r("   D. E = m/c")),
+    p(r("B. ") + r("E = mc", { red: true })),
+  ].join("");
+}
+
+test("WordImportService parses Phần I, II, III, IV with underline/red keys and metadata", async () => {
+  const body = [
+    p(r("TRƯỜNG THCS VÀ THPT PHÚ TÂN")),
+    p(r("TỔ LÝ - TIN")),
+    p(r("ĐỀ KIỂM TRA HỌC KỲ I NĂM HỌC 2026 - 2027")),
+    p(r("MÔN: Vật lí 12 THỜI GIAN LÀM BÀI: 50 PHÚT")),
+    p(r("PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn.")),
+    p(r("Câu 1: Vận tốc truyền sóng phụ thuộc vào yếu tố nào?")),
+    p(r("A. Tần số   ") + r("B. Bản chất môi trường", { underline: true }) + r("   C. Biên độ   D. Năng lượng")),
+    p(r("Câu 2: Ký hiệu góc pha là α = 30°.")),
+    p(r("A. Sai số   B. Độ lệch   C. Pha   ") + r("D. 30°", { red: true })),
+    p(r("PHẦN II. Câu trắc nghiệm đúng sai.")),
+    p(r("Câu 3: Xét chuyển động tròn đều:")),
+    p(r("a)", { underline: true }) + r(" Tốc độ dài không đổi.")),
+    p(r("b) Vectơ vận tốc không đổi.")),
+    p(r("c)", { red: true }) + r(" Gia tốc hướng tâm luôn hướng vào tâm.")),
+    p(r("d) Độ lớn gia tốc bằng không.")),
+    p(r("PHẦN III. Câu trắc nghiệm trả lời ngắn.")),
+    p(r("Câu 4: Tính chu kỳ dao động với f = 2 Hz (giây).")),
+    p(r("Đáp án: 0,5")),
+    p(r("B. TỰ LUẬN")),
+    p(r("Câu 5: Trình bày định luật bảo toàn cơ năng.")),
+  ].join("");
+
+  const docxBuf = await buildDocxBufferFromBodyXML(body);
+  const result = await parseDocxBuffer(docxBuf, "VatLy_K12_GK1.docx");
+
+  assert.equal(result.info.school, "TRƯỜNG THCS VÀ THPT PHÚ TÂN");
+  assert.equal(result.info.group, "TỔ LÝ - TIN");
+  assert.equal(result.info.durationMinutes, "50");
+  assert.equal(result.info.academicYear, "2026 - 2027");
+  assert.equal(result.info.grade, "12");
+
+  assert.equal(result.drafts.length, 5);
+  const [q1, q2, q3, q4, q5] = result.drafts;
+
+  assert.equal(q1.part, "Phần I");
+  assert.equal(q1.type, "multipleChoice");
+  assert.equal(q1.options.length, 4);
+  assert.equal(q1.answerText, "B");
+
+  assert.equal(q2.part, "Phần I");
+  assert.equal(q2.answerText, "D");
+
+  assert.equal(q3.part, "Phần II");
+  assert.equal(q3.type, "trueFalse");
+  assert.equal(q3.assertions.length, 4);
+  assert.equal(q3.answerText, "a, c");
+
+  assert.equal(q4.part, "Phần III");
+  assert.equal(q4.type, "shortAnswer");
+  assert.equal(q4.answerText, "0,5");
+
+  assert.equal(q5.part, "Phần IV");
+  assert.equal(q5.type, "essay");
+  assert.equal(getDraftWarning(q1), null);
+  assert.equal(getDraftWarning(q3), null);
+  assert.equal(getDraftWarning(q4), null);
+  assert.equal(getDraftWarning(q5), null);
+});
+
+test("WordImportService ignores short red/underlined words in Phần II unless marker prefix", async () => {
+  const body = [
+    p(r("PHẦN II. Đúng sai")),
+    p(r("Câu 1: Nhận định nào đúng?")),
+    p(r("a) Áp suất khí ") + r("tăng", { underline: true }) + r(" khi nén đẳng nhiệt.")),
+    p(r("b)", { underline: true }) + r(" Thể tích giảm tỉ lệ nghịch áp suất.")),
+  ].join("");
+
+  const docxBuf = await buildDocxBufferFromBodyXML(body);
+  const result = await parseDocxBuffer(docxBuf, "test_tf_trap.docx");
+  assert.equal(result.drafts.length, 1);
+  // a) only had word "tăng" underlined (not prefix a)), so only b) prefix WAS underlined
+  assert.equal(result.drafts[0].answerText, "b");
+});
+
+test("hasMultipleQuestions and splitIfMultiple cleanly split two stuck questions", () => {
+  const stuck: ImportedQuestionDraft = {
+    id: "q-stuck",
+    number: 1,
+    part: "Phần I",
+    type: "multipleChoice",
+    stem: "Nội dung câu 1\nA. 1   B. 2   C. 3   D. 4.\nCâu 2: Nội dung câu 2",
+    options: ["A. Đáp án 2A", "B. Đáp án 2B", "C. Đáp án 2C", "D. Đáp án 2D"],
+    assertions: [],
+    answerText: "A",
+    mediaFileNames: [],
+    sourcePart: "Phần I",
+    sourceOrderInPart: 0,
+    hasContentEdits: false,
+    hasStemEdits: false,
+  };
+
+  assert.equal(hasMultipleQuestions(stuck), true);
+  const pair = splitIfMultiple(stuck);
+  assert.ok(pair);
+  assert.equal(pair[0].number, 1);
+  assert.equal(pair[0].stem, "Nội dung câu 1");
+  assert.equal(pair[0].options.length, 4);
+  assert.equal(pair[1].number, 2);
+  assert.equal(pair[1].stem, "Nội dung câu 2");
+  assert.equal(pair[1].options.length, 4);
+});
+
+test("MixingEngine maintains permutation and answer-key invariants across rules", () => {
+  const drafts: ImportedQuestionDraft[] = [
+    {
+      id: "d1",
+      number: 1,
+      part: "Phần I",
+      type: "multipleChoice",
+      stem: "Câu hỏi 1",
+      options: ["A. x", "B. x", "C. y", "D. z"], // duplicate content B matches A
+      assertions: [],
+      answerText: "B",
+      mediaFileNames: [],
+      sourcePart: "Phần I",
+      sourceOrderInPart: 0,
+      hasContentEdits: false,
+      hasStemEdits: false,
+    },
+    {
+      id: "d2",
+      number: 2,
+      part: "Phần I",
+      type: "multipleChoice",
+      stem: "Câu hỏi 2",
+      options: ["A. Một", "B. Hai", "C. Ba", "D. Bốn"],
+      assertions: [],
+      answerText: "C",
+      mediaFileNames: [],
+      sourcePart: "Phần I",
+      sourceOrderInPart: 1,
+      hasContentEdits: false,
+      hasStemEdits: false,
+    },
+    {
+      id: "d3",
+      number: 3,
+      part: "Phần II",
+      type: "trueFalse",
+      stem: "Câu đúng sai 3",
+      options: [],
+      assertions: ["a) Ý 0", "b) Ý 1", "c) Ý 2", "d) Ý 3"],
+      answerText: "a, d",
+      mediaFileNames: [],
+      sourcePart: "Phần II",
+      sourceOrderInPart: 0,
+      hasContentEdits: false,
+      hasStemEdits: false,
+    },
+    {
+      id: "d4",
+      number: 4,
+      part: "Phần III",
+      type: "shortAnswer",
+      stem: "Câu trả lời ngắn 4",
+      options: [],
+      assertions: [],
+      answerText: "12,5",
+      mediaFileNames: [],
+      sourcePart: "Phần III",
+      sourceOrderInPart: 0,
+      hasContentEdits: false,
+      hasStemEdits: false,
+    },
+  ];
+
+  const variants = makeVariants(drafts, 1201, 6, true, {
+    "Phần I": 3,
+    "Phần II": 3,
+    "Phần III": 0,
+  });
+
+  assert.equal(variants.length, 6);
+  assert.deepEqual(
+    variants.map((v) => v.code),
+    [1201, 1202, 1203, 1204, 1205, 1206]
+  );
+
+  for (const v of variants) {
+    assert.equal(v.questions.length, 4);
+    // Part order maintained: Phần I before Phần II before Phần III
+    const ranks = v.questions.map((q) => partRank(q.part));
+    assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b));
+
+    // Question numbering resets 1..N per part (Vietnamese GDPT 2018 layout)
+    assert.deepEqual(
+      v.questions.map((q) => q.number),
+      [1, 2, 1, 1]
+    );
+
+    const mc1 = v.questions.find((q) => q.sourceDraftID === "d1")!;
+    const origIdx1 = mc1.sourceOptionIndices.indexOf(1); // B was index 1
+    assert.equal(mc1.answerText, String.fromCharCode(65 + origIdx1));
+
+    const tf3 = v.questions.find((q) => q.sourceDraftID === "d3")!;
+    const origTrueSet = new Set([0, 3]); // a and d
+    const expectedTF = tf3.sourceAssertionIndices
+      .map((srcIdx, newIdx) => (origTrueSet.has(srcIdx) ? String.fromCharCode(97 + newIdx) : null))
+      .filter((x): x is string => x !== null)
+      .join(", ");
+    assert.equal(tf3.answerText, expectedTF);
+  }
+});
+
+test("Export pipeline outputs valid template DOCX, XLSX answers, TNMaker PNG QR codes, and ZIP package", async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-test-"));
+  try {
+    const templateBody = [
+      p(r("TRƯỜNG THPT PHÚ TÂN", { bold: true })),
+      p(r("ĐỀ KIỂM TRA VẬT LÍ 12")),
+      p(r("Môn thi: Vật lí   Thời gian: 45 PHÚT")),
+      p(r("Mã đề: 101")),
+      p(r("PHẦN I. Trắc nghiệm", { bold: true })),
+      p(
+        r("Câu 1: Biểu thức ") +
+          '<m:oMath><m:r><m:t>v=±ω√(A²−x²)</m:t></m:r></m:oMath>' +
+          r(" có góc α = 45°.")
+      ),
+      p(r("A. Một")),
+      p(r("B. Hai", { underline: true })),
+      p(r("C. Ba")),
+      p(r("D. Bốn")),
+      p(r("Câu 2: Đơn vị công suất là gì?")),
+      p(r("A. J   ") + r("B. W", { red: true }) + r("   C. N   D. Pa")),
+      p(r("PHẦN II. Đúng sai", { bold: true })),
+      p(r("Câu 3: Xét dao động cơ:")),
+      p(r("a)", { underline: true }) + r(" Biên độ dương.")),
+      p(r("b) Pha ban đầu luôn dương.")),
+      p(r("c)", { red: true }) + r(" Tần số dương.")),
+      p(r("d) Cơ năng bằng không.")),
+      p(r("PHẦN III. Trả lời ngắn", { bold: true })),
+      p(r("Câu 4: Kết quả bằng bao nhiêu?")),
+      p(r("Đáp án: 42")),
+    ].join("");
+
+    const templatePath = path.join(tmpDir, "DeGoc.docx");
+    const templateBuf = await buildDocxBufferFromBodyXML(templateBody);
+    await fs.promises.writeFile(templatePath, templateBuf);
+
+    const parsed = await parseDocxBuffer(templateBuf, "DeGoc.docx");
+    assert.equal(parsed.drafts.length, 4);
+
+    const variants = makeVariants(parsed.drafts, 101, 2, true, {
+      "Phần I": 3,
+      "Phần II": 3,
+      "Phần III": 0,
+    });
+
+    const info = defaultExamInfo();
+    info.subject = "Vật lí";
+    info.grade = "12";
+    info.durationMinutes = "45";
+
+    const singleOutPath = path.join(tmpDir, "OutTemplate.docx");
+    const layoutSummary = await exportTemplateDocxWithReport(
+      templatePath,
+      variants,
+      info,
+      singleOutPath
+    );
+    assert.ok(layoutSummary.chosenFontSizePt === 13 || layoutSummary.chosenFontSizePt === 12);
+    assert.equal(layoutSummary.variantEstimatedPages.length, 2);
+
+    const outDocxZip = await JSZip.loadAsync(await fs.promises.readFile(singleOutPath));
+    const docXml = await outDocxZip.file("word/document.xml")!.async("string");
+    assertValidXml(docXml);
+    // Preserves OMML math and Unicode symbols
+    assert.ok(docXml.includes("<m:oMath>"));
+    assert.ok(docXml.includes("45°"));
+    // Contains variant codes and page break
+    assert.ok(docXml.includes("101"));
+    assert.ok(docXml.includes("102"));
+    assert.ok(docXml.includes('nextPage'));
+    // Answer underline / red formatting was stripped from options
+    assert.ok(!docXml.includes('FF0000'));
+
+    // XLSX test (uses inlineStr cells inside xl/worksheets/sheet1.xml)
+    const xlsxBuf = await exportAnswerXLSXBuffer(variants);
+    const xlsxZip = await JSZip.loadAsync(xlsxBuf);
+    const sheet1 = await xlsxZip.file("xl/worksheets/sheet1.xml")!.async("string");
+    assertValidXml(sheet1);
+    assert.ok(sheet1.includes("101"));
+    assert.ok(sheet1.includes("102"));
+    assert.ok(sheet1.includes("42"));
+
+    // QR + TNMaker JSON test
+    const tnStr = makeTNMakerAnswerString(variants[0]);
+    assert.ok(tnStr.length > 0);
+    const tnJson = buildTNMakerJSON(variants);
+    assert.ok(tnJson.includes('"101"'));
+    const qrs = await generateTNMakerQRCodes(variants);
+    assert.equal(qrs.length, 1);
+    assert.equal(qrs[0].data[0], 0x89);
+    assert.equal(qrs[0].data[1], 0x50); // PNG magic
+
+    // Full ZIP package test
+    const zipPath = path.join(tmpDir, "DeGoc_TNMaker.zip");
+    const pkg = await exportPackageWithReport({
+      variants,
+      sourceName: "DeGoc.docx",
+      sourceFilePath: templatePath,
+      info,
+      destinationZipPath: zipPath,
+    });
+    assert.equal(pkg.outputPath, zipPath);
+    const pkgZip = await JSZip.loadAsync(await fs.promises.readFile(zipPath));
+    const fileNames = Object.keys(pkgZip.files);
+    assert.ok(fileNames.includes("Đề gộp tất cả các mã đề.docx"));
+    assert.ok(fileNames.includes("Mã đề 101.docx"));
+    assert.ok(fileNames.includes("Mã đề 102.docx"));
+    assert.ok(fileNames.includes("Đáp án.xlsx"));
+    assert.ok(fileNames.includes("QRCode_TNMaker.png"));
+    assert.ok(fileNames.includes("QrCode1.png"));
+
+    // Plain fallback (sourceFilePath: null)
+    const plainZipPath = path.join(tmpDir, "Plain_TNMaker.zip");
+    await exportPackageWithReport({
+      variants,
+      sourceName: "Plain.docx",
+      sourceFilePath: null,
+      info,
+      destinationZipPath: plainZipPath,
+    });
+    const plainZip = await JSZip.loadAsync(await fs.promises.readFile(plainZipPath));
+    assert.ok(plainZip.file("Đề gộp tất cả các mã đề.docx"));
+    assert.ok(plainZip.file("Mã đề 101.docx"));
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚT table cells", async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-fit-"));
+  try {
+    const tableHeader = `<w:tbl><w:tr><w:tc>${p(r("Môn thi: Vật lí"))}</w:tc><w:tc>${p(r("Thời gian: 45 PHÚT"))}</w:tc></w:tr></w:tbl>`;
+    const longFiller = "Nội dung rất dài về dao động cơ học, con lắc lò xo, con lắc đơn và sóng cơ trong môi trường đàn hồi đẳng hướng ".repeat(5);
+    const questionsXml: string[] = [];
+    for (let i = 1; i <= 24; i++) {
+      questionsXml.push(p(r(`Câu ${i}: ${longFiller}`)));
+      questionsXml.push(p(r("A. Phương án thứ nhất dài vừa phải để đo chiều rộng dòng   ") + r("B. Phương án đúng", { underline: true })));
+      questionsXml.push(p(r("C. Phương án thứ ba cũng dài vừa phải   D. Phương án thứ tư")));
+    }
+
+    const templateBody = [
+      tableHeader,
+      p(r("Mã đề: 201")),
+      p(r("PHẦN I. Trắc nghiệm")),
+      p(r("Bài toán thực tế tham khảo"), '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+      ...questionsXml,
+    ].join("");
+
+    const templateBuf = await buildDocxBufferFromBodyXML(templateBody);
+    const templatePath = path.join(tmpDir, "LongTemplate.docx");
+    await fs.promises.writeFile(templatePath, templateBuf);
+
+    const parsed = await parseDocxBuffer(templateBuf, "LongTemplate.docx");
+    assert.ok(parsed.drafts.length >= 24);
+
+    const variants = makeVariants(parsed.drafts, 201, 2, true, { "Phần I": 3 });
+    const info = defaultExamInfo();
+    info.subject = "Vật lí";
+    info.durationMinutes = "60";
+    info.pageFitMode = "fit4A4Pages";
+
+    const outPath = path.join(tmpDir, "LongOut.docx");
+    const summary = await exportTemplateDocxWithReport(templatePath, variants, info, outPath);
+    assert.equal(summary.chosenFontSizePt, 12);
+
+    const outZip = await JSZip.loadAsync(await fs.promises.readFile(outPath));
+    const docXml = await outZip.file("word/document.xml")!.async("string");
+    assertValidXml(docXml);
+    // Isolated metadata cells stay separate and format cleanly ("MÔN: ..." + "60 phút")
+    assert.ok(docXml.includes("MÔN: Vật lí"));
+    assert.ok(docXml.includes("60 phút"));
+    assert.ok(docXml.includes("Bài toán thực tế tham khảo"));
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,39 +1,56 @@
-# MMix
+# DTMix – Trộn đề trắc nghiệm từ file Word (.docx)
 
-MMix là ứng dụng macOS chuyên **trộn đề trắc nghiệm từ file Word**, theo quy trình ngắn gọn:
+**DTMix** là ứng dụng desktop ngoại tuyến (hoạt động không cần Internet) hỗ trợ giáo viên trộn đề kiểm tra/đề thi từ tệp Microsoft Word (`.docx`) chuẩn cấu trúc GDPT 2018 cho **Windows** và **macOS**, giữ nguyên công thức Toán/Lý/Hóa (OMML & MathType), hình ảnh, bảng biểu và xuất trọn gói **Word + Đáp án Excel + mã QR TNMaker**.
 
-1. Chọn đề gốc `.docx`.
-2. Kiểm tra cấu trúc Phần I, Phần II và Phần III.
-3. Chọn mã bắt đầu và số lượng mã đề.
-4. Tạo các mã đề, sau đó xuất đề và đáp án.
+---
 
-MMix không còn dùng ma trận, đặc tả hay ngân hàng câu hỏi trong luồng chính. Các phần quản lý câu hỏi cũ vẫn được giữ trong mã nguồn để tránh mất dữ liệu, nhưng không còn là màn hình khởi động.
+## Tải về sử dụng ngay (Dành cho bạn bè & giáo viên)
 
-File `.doc` đời cũ cần được lưu lại thành `.docx` trước khi nạp.
+Vào mục **[Releases](https://github.com/dtoffice1921/DTMix/releases/latest)** để tải bản phù hợp với máy tính của bạn:
 
-## Nguyên tắc học theo TNMix
+- **Windows (64-bit)**:
+  - `DTMix Setup 2.0.0.exe` — Bộ cài đặt có shortcut Desktop / Start Menu.
+  - `DTMix 2.0.0.exe` — Bản chạy trực tiếp (Portable), không cần cài đặt.
+  - *(Lưu ý: Nếu Windows Defender SmartScreen hiện cảnh báo do app chưa ký số, chọn **More info** → **Run anyway**.)*
+- **macOS (Apple Silicon M1/M2/M3/M4)**:
+  - `DTMix-2.0.0-arm64-mac.zip` — Giải nén và kéo `DTMix.app` vào thư mục **Applications**.
+  - *(Lưu ý: Lần đầu mở nếu macOS báo app từ nhà phát triển chưa xác định, nhấn **Chuột phải → Open**, hoặc chạy `xattr -cr /Applications/DTMix.app`.)*
 
-- Nhận diện phần theo `PHẦN I`, `PHẦN II`, `PHẦN III`, `PHẦN IV`.
-- Nhận diện câu theo `Câu 1.` hoặc `Question 1.`.
-- Nhận diện phương án Phần I bằng `A.`, `B.`, `C.`, `D.`.
-- Nhận diện mệnh đề Phần II bằng `a)`, `b)`, `c)`, `d)`.
-- Phần III giữ đáp án dạng chữ in hoa và số thô, ví dụ `A. 22,4`; không thêm đơn vị hoặc sai số.
-- Có bốn chế độ trộn cho từng phần: không trộn, trộn câu, trộn đáp án, trộn cả câu và đáp án.
-- Có thể giữ nguyên vị trí một phần bằng tùy chọn giữ thứ tự phần.
-- Không tải file lên máy chủ, không gọi API và không yêu cầu Internet.
-- Đáp án được xuất thành bảng Excel `.xlsx`, với mã đề theo cột và câu hỏi theo hàng.
+---
 
-## Đóng gói và kiểm thử
+## Quy trình trộn đề 4 bước
 
-- Chạy test hồi quy:
-  `swift test --disable-sandbox`
-- Biên dịch ứng dụng:
-  `swift build --disable-sandbox`
-- Tạo gói ứng dụng macOS (`MMix.app` bản release):
-  `./build-app.sh`
-- Hoặc mở thư mục `MMix` / `Package.swift` bằng Xcode và chạy scheme `MMix`.
+1. **Chọn đề Word (`.docx`)**: Kéo thả hoặc chọn tệp `.docx` *(tệp `.doc` đời cũ cần mở trong Word và Lưu dưới dạng `.docx`)*.
+2. **Kiểm tra nhanh câu hỏi & đáp án**:
+   - Hỗ trợ `PHẦN I` (Trắc nghiệm 4 lựa chọn `A. B. C. D.`), `PHẦN II` (Đúng/Sai `a) b) c) d)`), `PHẦN III` (Trả lời ngắn `Đáp án: ...`) và `PHẦN IV` / `B. TỰ LUẬN`.
+   - Đáp án đúng được đánh dấu bằng **gạch chân** hoặc **tô màu đỏ** trong file Word gốc; có thể chỉnh sửa trực tiếp hoặc tách câu bị dính ngay trên giao diện.
+3. **Thiết lập mã đề**: Chọn mã bắt đầu, số mã đề, quy tắc trộn từng phần (`0`: giữ nguyên, `1`: chỉ xáo đáp án, `2`: chỉ xáo câu hỏi, `3`: xáo cả câu & đáp án) và chế độ tự động dàn gọn **≤ 4 trang A4** (`13pt → 12pt`).
+4. **Xuất gói đề thi (`_TNMaker.zip`)**:
+   - `Đề gộp tất cả các mã đề.docx`
+   - Từng file `Mã đề XXXX.docx` riêng lẻ
+   - `Đáp án.xlsx`
+   - `QRCode_TNMaker.png` để quét chấm bài qua TNMaker
 
-## Kiến trúc hiện tại
+---
 
-- Luồng chính dùng `MixerWorkspaceView`, `WordImportService`, `MixingEngine`, `ImportedDraftEditorView`, `WordDocumentQuickLookView` và `MixerExportService` (xuất gói `.docx` từng mã, đề gộp, bảng đáp án `.xlsx` và mã QR TNMaker).
-- Các mô hình SwiftData và màn hình Ngân hàng câu hỏi cũ (`Models.swift`, `ExamBuilderView.swift`, `QuestionBankView`, `QuestionExportService.swift`...) vẫn được giữ lại trong `Sources/MMix/` để tương thích dữ liệu tham chiếu, không còn là màn hình khởi động mặc định.
+## Cấu trúc mã nguồn
+
+- [`DTMix-Desktop/`](./DTMix-Desktop) — Phiên bản đa nền tảng **Windows & macOS** (Electron + TypeScript + `jszip` + `sax` + `qrcode`).
+- [`Sources/`](./Sources) & [`Tests/`](./Tests) — Phiên bản Swift/macOS gốc (đã được sao lưu tại nhánh `backup/swift-macos` và tag `swift-backup-2026-12-02`).
+
+### Tự biên dịch từ mã nguồn (`DTMix-Desktop`)
+
+Yêu cầu **Node.js >= 22**:
+
+```bash
+cd DTMix-Desktop
+npm install
+npm test          # Biên dịch & chạy 6 bộ kiểm thử lõi
+npm start         # Mở ứng dụng Electron ở chế độ phát triển
+npm run pack:mac  # Đóng gói bản macOS (.app / .zip)
+npm run pack:win  # Đóng gói bản Windows (.exe Setup & Portable)
+```
+
+---
+
+*Created by Van Loi Nguyen*

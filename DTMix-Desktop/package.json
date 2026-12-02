@@ -1,0 +1,85 @@
+{
+  "name": "dtmix-desktop",
+  "version": "2.0.0",
+  "description": "DTMix – Ứng dụng trộn đề trắc nghiệm từ file Word đa nền tảng (Windows & macOS)",
+  "main": "dist/main/main.js",
+  "author": "Van Loi Nguyen",
+  "license": "ISC",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-renderer.mjs",
+    "start": "npm run build && electron .",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "pack:mac": "npm run build && electron-builder --mac",
+    "pack:win": "npm run build && electron-builder --win",
+    "pack:all": "npm run build && electron-builder --mac --win"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1",
+    "qrcode": "^1.5.4",
+    "sax": "^1.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/sax": "^1.2.7",
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  },
+  "build": {
+    "appId": "vn.mmix.dtmix",
+    "productName": "DTMix",
+    "copyright": "Created by Van Loi Nguyen",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "!dist/tests/**/*",
+      "src/renderer/index.html",
+      "src/renderer/styles.css",
+      "package.json"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "docx",
+        "name": "Microsoft Word Document",
+        "role": "Viewer"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.education",
+      "icon": "build/icon.icns",
+      "target": [
+        {
+          "target": "dir",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}
