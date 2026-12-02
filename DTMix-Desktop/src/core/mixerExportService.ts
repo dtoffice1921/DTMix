@@ -524,6 +524,62 @@ function appendingEndMarker(xml: string, fontHalfPoints = 24): string {
   return xml + marker;
 }
 
+function weightedTextLength(text: string): number {
+  let textLen = 0;
+  for (const ch of text.trim()) {
+    if (" .,;:'\"!|()[]/\\".includes(ch)) {
+      textLen += 0.55;
+    } else if (ch !== ch.toLowerCase() && ch === ch.toUpperCase()) {
+      textLen += 1.25;
+    } else {
+      textLen += 1.0;
+    }
+  }
+  return textLen;
+}
+
+function layoutOptionRunsIntoRows(
+  optionRuns: string[],
+  optionLengths: number[],
+  profile: DocxLayoutProfile,
+  printableWidth: number
+): string[] {
+  const halfPts = Math.max(24, profile.fontSizePt * 2);
+  const lineSpacing = Math.max(240, profile.lineSpacing240);
+  const font =
+    '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/>';
+  const rPrDefault = `<w:rPr>${font}<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr>`;
+  const tabRun = `<w:r>${rPrDefault}<w:tab/></w:r>`;
+  const limits = optionColumnLimits(printableWidth, profile.fontSizePt);
+
+  const pPr1Line = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 2 * limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 3 * limits.quarterStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
+  const pPr2Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.halfStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
+  const pPr4Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
+
+  const maxLen = optionLengths.reduce((m, v) => Math.max(m, v), 0);
+  const totalLen = optionLengths.reduce((a, b) => a + b, 0);
+
+  if (optionRuns.length === 4) {
+    if (maxLen <= limits.maxChars1Col && totalLen <= limits.maxChars1Col * 4 - 4) {
+      return [
+        `<w:p>${pPr1Line}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
+      ];
+    }
+    if (maxLen <= limits.maxChars2Col) {
+      return [
+        `<w:p>${pPr2Lines}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}</w:p>`,
+        `<w:p>${pPr2Lines}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
+      ];
+    }
+    return optionRuns.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
+  }
+
+  if (optionRuns.length === 2 && maxLen <= limits.maxChars2Col) {
+    return [`<w:p>${pPr2Lines}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}</w:p>`];
+  }
+  return optionRuns.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
+}
+
 function renderPlainOptionsBlocks(
   mixed: MixedQuestion,
   profile: DocxLayoutProfile,
@@ -531,14 +587,12 @@ function renderPlainOptionsBlocks(
 ): string[] {
   if (mixed.type !== "multipleChoice" && mixed.type !== "trueFalse") return [];
   const halfPts = Math.max(24, profile.fontSizePt * 2);
-  const lineSpacing = Math.max(240, profile.lineSpacing240);
   const font =
     '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/>';
   const rPrNormal = `<w:rPr>${font}<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr>`;
   const rPrBold = `<w:rPr>${font}<w:b/><w:bCs/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr>`;
   const isTrueFalse = mixed.type === "trueFalse";
   const items = isTrueFalse ? mixed.assertions : mixed.options;
-  const tabRun = `<w:r>${rPrNormal}<w:tab/></w:r>`;
 
   const optionRuns = items.map((item, idx) => {
     const lbl = labelAt(idx, isTrueFalse);
@@ -547,26 +601,14 @@ function renderPlainOptionsBlocks(
     return `<w:r>${rPrBold}<w:t xml:space="preserve">${lbl}${suffix} </w:t></w:r><w:r>${rPrNormal}<w:t xml:space="preserve">${escapeXml(content)}</w:t></w:r>`;
   });
 
-  const maxLen = items.reduce((m, s) => Math.max(m, s.length), 0);
-  const totalLen = items.reduce((acc, s) => acc + s.length, 0);
-  const limits = optionColumnLimits(printableWidth, profile.fontSizePt);
+  const optionLengths = items.map((item, idx) => {
+    const lbl = labelAt(idx, isTrueFalse);
+    const suffix = isTrueFalse ? ")" : ".";
+    const content = item.trim().replace(/^[A-Za-z]\s*[.):]\s*/, "");
+    return weightedTextLength(`${lbl}${suffix} ${content}`);
+  });
 
-  const pPr1Line = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 2 * limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 3 * limits.quarterStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrNormal}</w:pPr>`;
-  const pPr2Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.halfStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrNormal}</w:pPr>`;
-  const pPr4Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrNormal}</w:pPr>`;
-
-  if (optionRuns.length === 4 && maxLen <= limits.maxChars1Col && totalLen <= limits.maxChars1Col * 4 - 4) {
-    return [
-      `<w:p>${pPr1Line}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
-    ];
-  }
-  if (optionRuns.length === 4 && maxLen <= limits.maxChars2Col) {
-    return [
-      `<w:p>${pPr2Lines}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}</w:p>`,
-      `<w:p>${pPr2Lines}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
-    ];
-  }
-  return optionRuns.map((run) => `<w:p>${pPr4Lines}${tabRun}${run}</w:p>`);
+  return layoutOptionRunsIntoRows(optionRuns, optionLengths, profile, printableWidth);
 }
 
 function renderPlainMixedQuestion(
@@ -934,8 +976,7 @@ function splitCombinedChoiceParagraph(
   const optionStarts: number[] = [];
   for (const match of xml.slice(0, paragraphEnd).matchAll(RUN_BLOCK_REGEX)) {
     if (match.index === undefined) continue;
-    T_TAG_CAPTURE_REGEX.lastIndex = 0;
-    const textMatch = T_TAG_CAPTURE_REGEX.exec(match[0]);
+    const textMatch = match[0].match(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/);
     if (!textMatch) continue;
     const value = unescapeXml(textMatch[1]);
     if (labelRegex.test(value)) optionStarts.push(match.index);
@@ -1075,59 +1116,30 @@ function renderQuestion(
     });
 
     const effectiveLength = (runs: string): number => {
-      const vis = visibleText(runs).trim();
-      let textLen = 0;
-      for (const ch of vis) {
-        textLen += ch !== ch.toLowerCase() && ch === ch.toUpperCase() ? 1.2 : 1.0;
-      }
+      const textLen = weightedTextLength(visibleText(runs));
       let mathLen = 0;
       const widthMatches = Array.from(runs.matchAll(STYLE_WIDTH_PT_REGEX));
       if (widthMatches.length > 0) {
         for (const wm of widthMatches) {
           const pt = parseFloat(wm[1]);
-          if (!Number.isNaN(pt)) mathLen += Math.max(1.5, pt / 6.5);
+          if (!Number.isNaN(pt)) mathLen += Math.max(1.5, pt / 6.0);
         }
       } else {
-        const mathCount =
-          Math.max(0, runs.split("<w:object").length - 1) +
-          Math.max(0, runs.split("<m:oMath").length - 1);
-        mathLen = mathCount * 5.0;
+        const oleCount = Math.max(0, runs.split("<w:object").length - 1);
+        const omathCount = Math.max(0, runs.split("<m:oMath").length - 1);
+        // Word <m:oMath> text is already counted inside visibleText(runs); add small padding for spacing/operators.
+        mathLen = oleCount * 5.5 + omathCount * 1.5;
       }
       return textLen + mathLen;
     };
 
     const optionLengths = relabelledOptions.map(effectiveLength);
-    const maxOptionLen = optionLengths.reduce((m, v) => Math.max(m, v), 0);
-    const totalOptionLen = optionLengths.reduce((a, b) => a + b, 0);
-
-    const tabRun = `<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:tab/></w:r>`;
-    const limits = optionColumnLimits(printableWidth, profile.fontSizePt);
-
-    const pPr1Line = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 2 * limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 3 * limits.quarterStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr></w:pPr>`;
-    const pPr2Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.halfStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr></w:pPr>`;
-    const pPr4Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr></w:pPr>`;
-
-    let reorderedParagraphs: string[];
-    if (relabelledOptions.length === 4) {
-      if (maxOptionLen <= limits.maxChars1Col && totalOptionLen <= limits.maxChars1Col * 4 - 4) {
-        reorderedParagraphs = [
-          `<w:p>${pPr1Line}${tabRun}${relabelledOptions[0]}${tabRun}${relabelledOptions[1]}${tabRun}${relabelledOptions[2]}${tabRun}${relabelledOptions[3]}</w:p>`,
-        ];
-      } else if (maxOptionLen <= limits.maxChars2Col) {
-        reorderedParagraphs = [
-          `<w:p>${pPr2Lines}${tabRun}${relabelledOptions[0]}${tabRun}${relabelledOptions[1]}</w:p>`,
-          `<w:p>${pPr2Lines}${tabRun}${relabelledOptions[2]}${tabRun}${relabelledOptions[3]}</w:p>`,
-        ];
-      } else {
-        reorderedParagraphs = relabelledOptions.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
-      }
-    } else if (relabelledOptions.length === 2 && maxOptionLen <= limits.maxChars2Col) {
-      reorderedParagraphs = [
-        `<w:p>${pPr2Lines}${tabRun}${relabelledOptions[0]}${tabRun}${relabelledOptions[1]}</w:p>`,
-      ];
-    } else {
-      reorderedParagraphs = relabelledOptions.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
-    }
+    const reorderedParagraphs = layoutOptionRunsIntoRows(
+      relabelledOptions,
+      optionLengths,
+      profile,
+      printableWidth
+    );
     return [...stemBlocks, ...reorderedParagraphs];
   }
 

@@ -165,18 +165,22 @@ export function isOptionOrAssertionText(text: string, allowDotAssertion = false)
     return true;
   }
   const regex = allowDotAssertion ? INLINE_OPTION_CHECK_ALLOW_DOT_PATTERN : INLINE_OPTION_CHECK_REGEX;
-  regex.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(trimmed)) !== null) {
-    if (!isPrecededByDegreeOrUnit(trimmed, m.index)) {
-      const after = trimmed
-        .slice(m.index + m[0].length)
-        .replace(/^[ \t\r\n.,;:]+|[ \t\r\n.,;:]+$/g, "");
-      if (after !== "") return true;
+  try {
+    regex.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(trimmed)) !== null) {
+      if (!isPrecededByDegreeOrUnit(trimmed, m.index)) {
+        const after = trimmed
+          .slice(m.index + m[0].length)
+          .replace(/^[ \t\r\n.,;:]+|[ \t\r\n.,;:]+$/g, "");
+        if (after !== "") return true;
+      }
+      if (m[0].length === 0) regex.lastIndex++;
     }
-    if (m[0].length === 0) regex.lastIndex++;
+    return false;
+  } finally {
+    regex.lastIndex = 0;
   }
-  return false;
 }
 
 function splitBlockIfInstructionAndQuestion(block: string): string[] {
@@ -458,8 +462,7 @@ function simplifyingSectionPagesFields(xml: string): string {
     const fieldXML = result.slice(beginStart, endAbs);
     const folded = foldVietnamese(fieldXML);
     if (folded.includes("sectionpages") || folded.includes("numpages")) {
-      T_TAG_CAPTURE_REGEX.lastIndex = 0;
-      const textMatch = T_TAG_CAPTURE_REGEX.exec(fieldXML);
+      const textMatch = fieldXML.match(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/);
       if (textMatch) {
         const cachedValue = textMatch[1];
         const simpleField = `<w:fldSimple w:instr="SECTIONPAGES"><w:r><w:rPr><w:i/></w:rPr><w:t>${cachedValue}</w:t></w:r></w:fldSimple>`;
@@ -470,6 +473,7 @@ function simplifyingSectionPagesFields(xml: string): string {
     }
     searchStart = endAbs;
   }
+  FLD_BEGIN_REGEX.lastIndex = 0;
   return result;
 }
 
@@ -738,30 +742,32 @@ function splitParagraphHeaderAndBody(xml: string): { prefix: string; body: strin
 function countLeadingTabsBeforeText(body: string): number {
   if (!body.includes("<w:tab")) return 0;
   let tabs = 0;
-  XML_TOKEN_REGEX.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = XML_TOKEN_REGEX.exec(body)) !== null) {
-    const token = m[0];
-    const name = m[1];
-    if (name === "w:tab" && !token.startsWith("</")) {
-      tabs++;
-    } else if (name === "w:t" && !token.startsWith("</") && !token.endsWith("/>")) {
-      const textStart = m.index + token.length;
-      const closeIdx = body.indexOf("</w:t>", textStart);
-      if (closeIdx !== -1 && body.slice(textStart, closeIdx).trim() !== "") {
+  try {
+    XML_TOKEN_REGEX.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = XML_TOKEN_REGEX.exec(body)) !== null) {
+      const token = m[0];
+      const name = m[1];
+      if (name === "w:tab" && !token.startsWith("</")) {
+        tabs++;
+      } else if (name === "w:t" && !token.startsWith("</") && !token.endsWith("/>")) {
+        const textStart = m.index + token.length;
+        const closeIdx = body.indexOf("</w:t>", textStart);
+        if (closeIdx !== -1 && body.slice(textStart, closeIdx).trim() !== "") {
+          return tabs;
+        }
+      } else if (name === "w:drawing" || name === "w:pict" || name === "m:oMath") {
         return tabs;
       }
-    } else if (name === "w:drawing" || name === "w:pict" || name === "m:oMath") {
-      return tabs;
     }
+    return tabs;
+  } finally {
+    XML_TOKEN_REGEX.lastIndex = 0;
   }
-  return tabs;
 }
 
 function firstNonEmptyTextValue(body: string): string {
-  T_TAG_CAPTURE_REGEX.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = T_TAG_CAPTURE_REGEX.exec(body)) !== null) {
+  for (const m of body.matchAll(/<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g)) {
     const val = unescapeXml(m[1]);
     if (val.trim() !== "") return val;
   }

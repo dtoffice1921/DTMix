@@ -9,11 +9,11 @@
 Vào mục **[Releases](https://github.com/dtoffice1921/DTMix/releases/latest)** để tải bản phù hợp với máy tính của bạn:
 
 - **Windows (64-bit)**:
-  - `DTMix Setup 2.0.0.exe` — Bộ cài đặt có shortcut Desktop / Start Menu.
-  - `DTMix 2.0.0.exe` — Bản chạy trực tiếp (Portable), không cần cài đặt.
+  - `DTMix Setup 2.0.1.exe` — Bộ cài đặt có shortcut Desktop / Start Menu.
+  - `DTMix 2.0.1.exe` — Bản chạy trực tiếp (Portable), không cần cài đặt.
   - *(Lưu ý: Nếu Windows Defender SmartScreen hiện cảnh báo do app chưa ký số, chọn **More info** → **Run anyway**.)*
 - **macOS (Apple Silicon M1/M2/M3/M4)**:
-  - `DTMix-2.0.0-arm64-mac.zip` — Giải nén và kéo `DTMix.app` vào thư mục **Applications**.
+  - `DTMix-2.0.1-arm64-mac.zip` — Giải nén và kéo `DTMix.app` vào thư mục **Applications**.
   - *(Lưu ý: Lần đầu mở nếu macOS báo app từ nhà phát triển chưa xác định, nhấn **Chuột phải → Open**, hoặc chạy `xattr -cr /Applications/DTMix.app`.)*
 
 ---

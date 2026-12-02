@@ -184,9 +184,8 @@ export function optionColumnLimits(
   const quarterStep = Math.max(2100, Math.floor((printableWidth - 400) / 4));
   const halfStep = Math.max(4200, Math.floor((printableWidth - 400) / 2));
   const fontPt = Math.max(12, fontSizePt);
-  const approxCharPt = fontPt * 0.51;
-  const maxChars1Col = Math.max(14, Math.floor((quarterStep / 20.0 - 10.0) / approxCharPt));
-  const maxChars2Col = Math.max(32, Math.floor((halfStep / 20.0 - 12.0) / approxCharPt));
+  const maxChars1Col = Math.max(15, Math.floor((quarterStep / 20.0 - 12.0) / (fontPt * 0.48)));
+  const maxChars2Col = Math.max(36, Math.floor((halfStep / 20.0 - 14.0) / (fontPt * 0.45)));
   return { quarterStep, halfStep, maxChars1Col, maxChars2Col };
 }
 

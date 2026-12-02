@@ -1,6 +1,6 @@
 {
   "name": "dtmix-desktop",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "DTMix – Ứng dụng trộn đề trắc nghiệm từ file Word đa nền tảng (Windows & macOS)",
   "main": "dist/main/main.js",
   "author": "Van Loi Nguyen",

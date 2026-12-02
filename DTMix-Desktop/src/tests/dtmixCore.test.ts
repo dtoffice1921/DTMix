@@ -597,3 +597,80 @@ test("updateService compares SemVer, selects platform assets, checks updates, an
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Export auto-arranges 4 separate-paragraph options into 1 row (fixed tabs), 2 rows, or 4 rows", async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-grid-"));
+  try {
+    // Long stem (>200 chars in run XML) to ensure firstNonEmptyTextValue early-return doesn't corrupt T_TAG_CAPTURE_REGEX.
+    const longStemText =
+      "Câu 1: Trong một thí nghiệm đo tốc độ tức thời của một xe lăn bằng cổng quang điện nối với đồng hồ đo thời gian hiện số, kết quả đo được là";
+    const templateBody = [
+      p(r("PHẦN I. Trắc nghiệm")),
+      // Q1: 4 separate paragraphs, short answers -> 1 row with 4 fixed tab stops
+      p(r(longStemText)),
+      p(r("A. ") + r("50 m/s.", { underline: true })),
+      p(r("B. ") + r("5,0 m/s.")),
+      p(r("C. ") + r("0,5 m/s.")),
+      p(r("D. ") + r("0,08 m/s.")),
+      // Q2: another short 4-paragraph question -> identical 1-row fixed tab stops
+      p(r("Câu 2: Giá trị của gia tốc là bao nhiêu?")),
+      p(r("A. 1 m/s²")),
+      p(r("B. ") + r("2 m/s²", { red: true })),
+      p(r("C. 3 m/s²")),
+      p(r("D. 4 m/s²")),
+      // Q3: medium options -> 2 rows with 2 tab stops
+      p(r("Câu 3: Kết quả đo chiều dài thanh kim loại là")),
+      p(r("A. ") + r("L = 12,45 ± 0,02 mm.", { underline: true })),
+      p(r("B. L = 12,45 ± 0,02 cm.")),
+      p(r("C. L = (12,45 ± 0,02) cm.")),
+      p(r("D. L = 12,45 cm ± 0,02.")),
+      // Q4: long options -> 4 rows
+      p(r("Câu 4: Phát biểu nào sau đây đúng nhất?")),
+      p(r("A. ") + r("Cho biết hướng và khoảng cách từ vị trí đầu đến vị trí cuối cùng của vật chuyển động.", { underline: true })),
+      p(r("B. Luôn luôn có độ lớn lớn hơn hoặc bằng quãng đường vật đi được trong chuyển động cong.")),
+      p(r("C. Cho biết quãng đường thực tế mà vật đã đi được trên toàn bộ quỹ đạo chuyển động.")),
+      p(r("D. Là đại lượng vô hướng luôn mang giá trị dương trong mọi hệ quy chiếu.")),
+    ].join("");
+
+    const buf = await buildDocxBufferFromBodyXML(templateBody);
+    const tplPath = path.join(tmpDir, "GridTpl.docx");
+    await fs.promises.writeFile(tplPath, buf);
+
+    const parsed = await parseDocxBuffer(buf, "GridTpl.docx");
+    assert.equal(parsed.drafts.length, 4);
+
+    const variants = makeVariants(parsed.drafts, 1401, 1, true, { "Phần I": 3 });
+    const outPath = path.join(tmpDir, "GridOut.docx");
+    await exportTemplateDocxWithReport(tplPath, variants, defaultExamInfo(), outPath);
+
+    const outZip = await JSZip.loadAsync(await fs.promises.readFile(outPath));
+    const docXml = await outZip.file("word/document.xml")!.async("string");
+    assertValidXml(docXml);
+
+    const paras = docXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [];
+    const oneRowTabs: string[] = [];
+    let twoRowCount = 0;
+    let fourRowCount = 0;
+    for (const para of paras) {
+      const text = para.replace(/<[^>]+>/g, "").trim();
+      if (/^A\./.test(text) && text.includes("B.") && text.includes("C.") && text.includes("D.")) {
+        const stops = Array.from(para.matchAll(/w:pos="(\d+)"/g))
+          .map((m) => m[1])
+          .join(",");
+        oneRowTabs.push(stops);
+      } else if (/^A\./.test(text) && text.includes("B.") && !text.includes("C.")) {
+        twoRowCount++;
+      } else if (/^A\./.test(text) && !text.includes("B.")) {
+        fourRowCount++;
+      }
+    }
+
+    assert.equal(oneRowTabs.length, 2, "Both Q1 and Q2 should lay out on 1 row");
+    assert.equal(oneRowTabs[0], oneRowTabs[1], "All 1-row questions must share identical fixed tab stops");
+    assert.equal(oneRowTabs[0].split(",").length, 4, "1-row layout must define 4 tab stops");
+    assert.equal(twoRowCount, 1, "Q3 should lay out on 2 rows");
+    assert.equal(fourRowCount, 1, "Q4 should lay out on 4 rows");
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});

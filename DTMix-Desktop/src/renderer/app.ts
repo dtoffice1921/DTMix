@@ -129,7 +129,7 @@ const state: AppState = {
   exportModal: null,
   lastExport: null,
 
-  appVersion: "2.0.0",
+  appVersion: "2.0.1",
   updateChecking: false,
   updateModalOpen: false,
   updateResult: null,
