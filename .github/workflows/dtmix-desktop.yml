@@ -46,7 +46,9 @@ jobs:
           - name: windows
             os: windows-latest
           - name: macos
-            os: macos-latest
+            # The universal app (Apple Silicon + Intel) builds on either kind
+            # of runner; hosted Apple Silicon runners are often out of capacity.
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
