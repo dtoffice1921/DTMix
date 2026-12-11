@@ -8,13 +8,16 @@
 
 Vào mục **[Releases](https://github.com/dtoffice1921/DTMix/releases/latest)** để tải bản phù hợp với máy tính của bạn:
 
-- **Windows (64-bit)**:
-  - `DTMix Setup 2.0.1.exe` — Bộ cài đặt có shortcut Desktop / Start Menu.
-  - `DTMix 2.0.1.exe` — Bản chạy trực tiếp (Portable), không cần cài đặt.
+- **Windows 10/11 (64-bit)**:
+  - `DTMix.Setup.<phiên bản>.exe` — Bộ cài đặt có shortcut Desktop / Start Menu.
+  - `DTMix.<phiên bản>.exe` — Bản chạy trực tiếp (Portable), không cần cài đặt.
+  - *(DTMix dùng Microsoft Edge WebView2 có sẵn trên Windows 10/11. Nếu máy chưa có, bộ cài sẽ tự cài thêm; bản Portable thì cần máy đã có WebView2.)*
   - *(Lưu ý: Nếu Windows Defender SmartScreen hiện cảnh báo do app chưa ký số, chọn **More info** → **Run anyway**.)*
-- **macOS (Apple Silicon M1/M2/M3/M4)**:
-  - `DTMix-2.0.1-arm64-mac.zip` — Giải nén và kéo `DTMix.app` vào thư mục **Applications**.
+- **macOS 11 Big Sur trở lên, đã cập nhật Safari 16.4+ (Apple Silicon M1–M4 và Intel)**:
+  - `DTMix-<phiên bản>-universal-mac.zip` — Giải nén và kéo `DTMix.app` vào thư mục **Applications**.
   - *(Lưu ý: Lần đầu mở nếu macOS báo app từ nhà phát triển chưa xác định, nhấn **Chuột phải → Open**, hoặc chạy `xattr -cr /Applications/DTMix.app`.)*
+
+Từ bản chạy trên **Tauri**, bộ cài nhỏ hơn nhiều so với các bản Electron trước (75–100 MB), vì DTMix dùng trình duyệt có sẵn của hệ điều hành thay vì mang theo cả Chromium.
 
 ---
 
@@ -35,33 +38,38 @@ Vào mục **[Releases](https://github.com/dtoffice1921/DTMix/releases/latest)**
 
 ## Cấu trúc mã nguồn
 
-- [`DTMix-Desktop/`](./DTMix-Desktop) — Phiên bản đa nền tảng **Windows & macOS** (Electron + TypeScript + `jszip` + `sax` + `qrcode`).
+- [`DTMix-Desktop/`](./DTMix-Desktop) — Phiên bản đa nền tảng **Windows & macOS** chạy trên [Tauri 2](https://tauri.app):
+  - `src/core/` — Lõi TypeScript: đọc đề Word, trộn đề, xuất Word/Excel/QR (`jszip`, `sax`, `qrcode`, `pako`). Chạy ngay trong giao diện, không cần Node.js.
+  - `src/renderer/` — Giao diện; `tauriBridge.ts` nối giao diện với phần Rust.
+  - `src-tauri/` — Phần Rust: hộp thoại chọn/lưu tệp, đọc/ghi tệp, mở tệp & thư mục, menu, mở tệp `.docx` bằng double-click, kiểm tra và tải bản cập nhật.
 - [`Sources/`](./Sources) & [`Tests/`](./Tests) — Phiên bản Swift/macOS gốc (đã được sao lưu tại nhánh `backup/swift-macos` và tag `swift-backup-2026-12-02`).
 
 ### Tự biên dịch từ mã nguồn (`DTMix-Desktop`)
 
-Yêu cầu **Node.js >= 22**:
+Yêu cầu **Node.js >= 22** và **[Rust](https://rustup.rs)** (bản stable). Trên Windows cần thêm *Visual Studio Build Tools* (C++); trên macOS cần *Xcode Command Line Tools*; trên Linux cần các gói trong [hướng dẫn của Tauri](https://tauri.app/start/prerequisites/).
 
 ```bash
 cd DTMix-Desktop
 npm install
-npm test          # Biên dịch & chạy 7 bộ kiểm thử lõi
-npm start         # Mở ứng dụng Electron ở chế độ phát triển
-npm run pack:mac  # Đóng gói bản macOS (.app / .zip)
-npm run pack:win  # Đóng gói bản Windows (.exe Setup & Portable)
+npm test           # Biên dịch & chạy các bộ kiểm thử lõi
+npm start          # Mở ứng dụng ở chế độ phát triển
+npm run pack:mac   # Đóng gói bản macOS universal (.app) — cần chạy trên máy Mac
+npm run pack:win   # Đóng gói bộ cài Windows (.exe) — cần chạy trên Windows
 ```
+
+Bộ cài Windows và macOS được GitHub Actions tự build ([`.github/workflows/dtmix-desktop.yml`](./.github/workflows/dtmix-desktop.yml)) mỗi khi `DTMix-Desktop/` thay đổi; tệp build nằm trong mục *Artifacts* của lượt chạy.
 
 ### Phát hành phiên bản cập nhật mới cho người dùng
 
-Ứng dụng kiểm tra phiên bản mới qua GitHub Releases (`/repos/dtoffice1921/DTMix/releases/latest`). Để phát hành bản mới (ví dụ `2.0.1`):
+Ứng dụng kiểm tra phiên bản mới qua GitHub Releases (`/repos/dtoffice1921/DTMix/releases/latest`). Để phát hành bản mới (ví dụ `2.1.0`):
 
-1. Tăng `"version"` trong `DTMix-Desktop/package.json` lên `"2.0.1"`.
-2. Chạy `npm run pack:mac` và `npm run pack:win` để tạo bộ cài mới trong `DTMix-Desktop/release/`.
-3. Tạo GitHub Release tag `v2.0.1` và đính kèm:
-   - `DTMix Setup 2.0.1.exe`
-   - `DTMix 2.0.1.exe`
-   - `DTMix-2.0.1-arm64-mac.zip`
-4. Người dùng đang mở DTMix chỉ cần nhấn **Cập nhật** trên thanh tiêu đề để tải và cài bản mới.
+1. Tăng `"version"` trong `DTMix-Desktop/package.json` lên `"2.1.0"` và đẩy lên `main`.
+2. Tạo và đẩy tag `v2.1.0` (`git tag v2.1.0 && git push origin v2.1.0`).
+3. GitHub Actions build bản Windows và macOS rồi tạo một **bản nháp** Release `v2.1.0` có sẵn:
+   - `DTMix.Setup.2.1.0.exe`
+   - `DTMix.2.1.0.exe`
+   - `DTMix-2.1.0-universal-mac.zip`
+4. Viết ghi chú phát hành và bấm **Publish release**. Người dùng đang mở DTMix chỉ cần nhấn **Cập nhật** trên thanh tiêu đề để tải và cài bản mới.
 
 ---
 

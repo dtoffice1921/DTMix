@@ -4,13 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import JSZip from "jszip";
+import jsQR from "jsqr";
+import { PNG } from "pngjs";
 import sax from "sax";
 import { makeVariants, partRank } from "../core/mixingEngine";
-import {
-  defaultExamInfo,
-  exportPackageWithReport,
-  exportTemplateDocxWithReport,
-} from "../core/mixerExportService";
+import { defaultExamInfo } from "../core/mixerExportService";
+import { exportPackageWithReport, exportTemplateDocxWithReport } from "./nodeFileExport";
 import {
   getDraftWarning,
   type ImportedQuestionDraft,
@@ -19,7 +18,6 @@ import {
 import {
   checkForUpdates,
   compareSemVer,
-  downloadFileWithProgress,
   isNewerVersion,
   selectBestAssetForPlatform,
 } from "../core/updateService";
@@ -33,7 +31,25 @@ import {
   exportAnswerXLSXBuffer,
   generateTNMakerQRCodes,
   makeTNMakerAnswerString,
+  renderQRCodePNG,
 } from "../core/xlsxQrExport";
+
+function decodeQRCodePNG(png: Uint8Array): string | null {
+  const image = PNG.sync.read(Buffer.from(png));
+  const decoded = jsQR(new Uint8ClampedArray(image.data), image.width, image.height);
+  return decoded ? decoded.data : null;
+}
+
+test("QR PNG encoder produces scannable codes with the exact TNMaker payload", () => {
+  const payloads = [
+    "DTMix",
+    '{"success":true,"type":5,"101":"ABCD#ĐSĐS_SSĐĐ#12,5"}',
+    `{"success":true,"type":5,${Array.from({ length: 24 }, (_, i) => `"${101 + i}":"${"ABCD".repeat(10)}#ĐSĐS_ĐĐSS#1,5_22"`).join(",")}}`,
+  ];
+  for (const text of payloads) {
+    assert.equal(decodeQRCodePNG(renderQRCodePNG(text, { scale: 10, margin: 2 })), text);
+  }
+});
 
 async function buildDocxBufferFromBodyXML(bodyInnerXml: string): Promise<Buffer> {
   const docXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -420,6 +436,7 @@ test("Export pipeline outputs valid template DOCX, XLSX answers, TNMaker PNG QR 
     assert.equal(qrs.length, 1);
     assert.equal(qrs[0].data[0], 0x89);
     assert.equal(qrs[0].data[1], 0x50); // PNG magic
+    assert.equal(decodeQRCodePNG(qrs[0].data), tnJson);
 
     // Full ZIP package test
     const zipPath = path.join(tmpDir, "DeGoc_TNMaker.zip");
@@ -506,7 +523,7 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
   }
 });
 
-test("updateService compares SemVer, selects platform assets, checks updates, and streams downloads", async () => {
+test("updateService compares SemVer, selects platform assets and checks updates", async () => {
   assert.equal(compareSemVer("v2.0.1", "2.0.0") > 0, true);
   assert.equal(compareSemVer("2.1.0", "v2.0.9") > 0, true);
   assert.equal(compareSemVer("2.0.0", "2.0.0-beta.1") > 0, true);
@@ -573,28 +590,16 @@ test("updateService compares SemVer, selects platform assets, checks updates, an
   assert.equal(mockCheck.latestVersion, "2.0.1");
   assert.equal(mockCheck.recommendedAsset?.name, "DTMix Setup 2.0.1.exe");
 
-  // Streaming download verification
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-upd-"));
-  try {
-    const payloadBytes = Buffer.from("DTMix-Binary-Test-Content");
-    const dest = path.join(tmpDir, "update.bin");
-    const percents: number[] = [];
-    await downloadFileWithProgress({
-      url: "https://github.com/test",
-      destinationPath: dest,
-      expectedSize: payloadBytes.length,
-      onProgress: (p) => percents.push(p.percent),
-      fetchImpl: (async () =>
-        new Response(payloadBytes, {
-          status: 200,
-          headers: { "content-length": String(payloadBytes.length) },
-        })) as typeof fetch,
-    });
-    const written = await fs.promises.readFile(dest);
-    assert.deepEqual(written, payloadBytes);
-    assert.equal(percents[percents.length - 1], 100);
-  } finally {
-    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  // A single universal macOS build is picked for both Apple Silicon and Intel
+  const universalAssets: ReleaseAsset[] = [
+    { name: "DTMix.Setup.2.1.0.exe", downloadUrl: "https://github.com/setup", size: 3000 },
+    { name: "DTMix-2.1.0-universal-mac.zip", downloadUrl: "https://github.com/mac", size: 9000 },
+  ];
+  for (const arch of ["arm64", "x64"]) {
+    assert.equal(
+      selectBestAssetForPlatform(universalAssets, { platform: "darwin", arch })?.name,
+      "DTMix-2.1.0-universal-mac.zip"
+    );
   }
 });
 

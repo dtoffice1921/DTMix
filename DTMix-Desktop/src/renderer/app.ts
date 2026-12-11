@@ -1,4 +1,5 @@
-import type { DtmixAPI, ExportPackageResponse } from "../preload/preload";
+import "./tauriBridge";
+import type { DtmixAPI, ExportPackageResponse } from "./bridgeTypes";
 import {
   getDraftWarning,
   type DocxExportLayoutSummary,

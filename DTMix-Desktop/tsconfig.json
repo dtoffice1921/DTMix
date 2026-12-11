@@ -10,12 +10,14 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
-    "sourceMap": false
+    "sourceMap": false,
+    "lib": [
+      "ES2022",
+      "DOM"
+    ]
   },
   "include": [
     "src/core/**/*.ts",
-    "src/main/**/*.ts",
-    "src/preload/**/*.ts",
     "src/tests/**/*.ts"
   ],
   "exclude": [

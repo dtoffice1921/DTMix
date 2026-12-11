@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { ReleaseAsset, UpdateCheckResult } from "./types";
 
 export const GITHUB_OWNER = "dtoffice1921";
@@ -60,7 +58,7 @@ export function isNewerVersion(latest: string, current: string): boolean {
 export function selectBestAssetForPlatform(
   assets: ReleaseAsset[],
   opts: {
-    platform: NodeJS.Platform;
+    platform: string;
     arch: string;
     isPortableWin?: boolean;
   }
@@ -100,7 +98,7 @@ export function parseGitHubReleasePayload(
   payload: unknown,
   currentVersion: string,
   platformOpts: {
-    platform: NodeJS.Platform;
+    platform: string;
     arch: string;
     isPortableWin?: boolean;
   }
@@ -149,8 +147,8 @@ export function parseGitHubReleasePayload(
 
 export async function checkForUpdates(opts: {
   currentVersion: string;
-  platform?: NodeJS.Platform;
-  arch?: string;
+  platform: string;
+  arch: string;
   isPortableWin?: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -193,84 +191,8 @@ export async function checkForUpdates(opts: {
 
   const json = await response.json();
   return parseGitHubReleasePayload(json, opts.currentVersion, {
-    platform: opts.platform ?? process.platform,
-    arch: opts.arch ?? process.arch,
+    platform: opts.platform,
+    arch: opts.arch,
     isPortableWin: opts.isPortableWin,
   });
-}
-
-export async function downloadFileWithProgress(opts: {
-  url: string;
-  destinationPath: string;
-  expectedSize?: number;
-  onProgress?: (progress: { receivedBytes: number; totalBytes: number; percent: number }) => void;
-  fetchImpl?: typeof fetch;
-}): Promise<string> {
-  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchFn !== "function") {
-    throw new Error("Môi trường hiện tại không hỗ trợ HTTP fetch.");
-  }
-
-  const response = await fetchFn(opts.url, {
-    headers: {
-      "User-Agent": "DTMix-Desktop",
-    },
-    redirect: "follow",
-  });
-
-  if (!response.ok || !response.body) {
-    throw new Error(`Không thể tải bản cập nhật (HTTP ${response.status}).`);
-  }
-
-  const headerLen = parseInt(response.headers.get("content-length") ?? "0", 10) || 0;
-  const totalBytes = headerLen > 0 ? headerLen : opts.expectedSize ?? 0;
-
-  await fs.promises.mkdir(path.dirname(opts.destinationPath), { recursive: true });
-  const tempPartPath = `${opts.destinationPath}.part`;
-  const writer = fs.createWriteStream(tempPartPath);
-
-  let receivedBytes = 0;
-  let lastReportedPercent = -1;
-
-  try {
-    const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        receivedBytes += value.byteLength;
-        if (!writer.write(Buffer.from(value))) {
-          await new Promise<void>((resolve) => writer.once("drain", resolve));
-        }
-        const percent =
-          totalBytes > 0 ? Math.min(99, Math.floor((receivedBytes / totalBytes) * 100)) : 0;
-        if (percent !== lastReportedPercent && opts.onProgress) {
-          lastReportedPercent = percent;
-          opts.onProgress({ receivedBytes, totalBytes, percent });
-        }
-      }
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      writer.on("error", reject);
-      writer.end(() => resolve());
-    });
-
-    if (receivedBytes <= 0) {
-      throw new Error("Tệp tải về rỗng, vui lòng thử lại.");
-    }
-    if (opts.expectedSize && opts.expectedSize > 0 && receivedBytes !== opts.expectedSize) {
-      throw new Error(
-        `Tệp tải về không khớp dung lượng (${receivedBytes}/${opts.expectedSize} bytes).`
-      );
-    }
-
-    await fs.promises.rename(tempPartPath, opts.destinationPath);
-    opts.onProgress?.({ receivedBytes, totalBytes: totalBytes || receivedBytes, percent: 100 });
-    return opts.destinationPath;
-  } catch (err) {
-    writer.destroy();
-    await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
-    throw err;
-  }
 }

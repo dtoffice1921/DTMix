@@ -1,6 +1,4 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { fileStem, randomUUID } from "./platform";
 import JSZip from "jszip";
 import sax from "sax";
 import { ImportedExamInfo, ImportedQuestionDraft, QuestionType, WordImportResult } from "./types";
@@ -752,7 +750,7 @@ function extractExamInfo(paragraphs: string[]): ImportedExamInfo {
   return info;
 }
 
-export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""): Promise<WordImportResult> {
+export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName = ""): Promise<WordImportResult> {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(buffer);
@@ -821,7 +819,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
           ? "essay"
           : defaultQuestionType(currentPart, qMatch[2], currentPartIsEssay);
         currentDraft = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           number,
           part: currentPart,
           type,
@@ -873,7 +871,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
         const nextNumber = (partQuestionCounts.get(currentPart) ?? 0) + 1;
         const orderInPart = sourcePartCounts.get(currentPart) ?? 0;
         currentDraft = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           number: nextNumber,
           part: currentPart,
           type: "essay",
@@ -930,7 +928,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
         const nextNumber = (partQuestionCounts.get(currentPart) ?? 0) + 1;
         const orderInPart = sourcePartCounts.get(currentPart) ?? 0;
         currentDraft = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           number: nextNumber,
           part: currentPart,
           type: "multipleChoice",
@@ -984,7 +982,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
         const nextNumber = (partQuestionCounts.get(currentPart) ?? 0) + 1;
         const orderInPart = sourcePartCounts.get(currentPart) ?? 0;
         currentDraft = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           number: nextNumber,
           part: currentPart,
           type: "trueFalse",
@@ -1073,7 +1071,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
         ? "essay"
         : defaultQuestionType(currentPart, text, currentPartIsEssay);
       currentDraft = {
-        id: crypto.randomUUID(),
+        id: randomUUID(),
         number: nextNumber,
         part: currentPart,
         type,
@@ -1099,7 +1097,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
           ? "essay"
           : defaultQuestionType(currentPart, text, currentPartIsEssay);
         currentDraft = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           number: nextNumber,
           part: currentPart,
           type,
@@ -1135,7 +1133,7 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
 
   const info = extractExamInfo(paragraphs);
   if (!info.grade && fileName) {
-    const baseName = path.basename(fileName, path.extname(fileName));
+    const baseName = fileStem(fileName);
     const match = baseName.match(FILENAME_GRADE_REGEX);
     if (match) info.grade = match[1];
   }
@@ -1143,10 +1141,6 @@ export async function parseDocxBuffer(buffer: Buffer | Uint8Array, fileName = ""
   return { paragraphs, drafts, info };
 }
 
-export async function parseDocxFile(filePath: string): Promise<WordImportResult> {
-  const buffer = await fs.promises.readFile(filePath);
-  return parseDocxBuffer(buffer, path.basename(filePath));
-}
 
 export function hasMultipleQuestions(draft: ImportedQuestionDraft): boolean {
   EMBEDDED_SAME_LINE_REGEX.lastIndex = 0;
@@ -1207,7 +1201,7 @@ export function splitIfMultiple(
   }
 
   const q2: ImportedQuestionDraft = {
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     number: targetMatch.secondNum,
     part: draft.part,
     type: draft.type,
