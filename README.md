@@ -24,7 +24,7 @@ Vào mục **[Releases](https://github.com/dtoffice1921/DTMix/releases/latest)**
 2. **Kiểm tra nhanh câu hỏi & đáp án**:
    - Hỗ trợ `PHẦN I` (Trắc nghiệm 4 lựa chọn `A. B. C. D.`), `PHẦN II` (Đúng/Sai `a) b) c) d)`), `PHẦN III` (Trả lời ngắn `Đáp án: ...`) và `PHẦN IV` / `B. TỰ LUẬN`.
    - Đáp án đúng được đánh dấu bằng **gạch chân** hoặc **tô màu đỏ** trong file Word gốc; có thể chỉnh sửa trực tiếp hoặc tách câu bị dính ngay trên giao diện.
-3. **Thiết lập mã đề**: Chọn mã bắt đầu, số mã đề, quy tắc trộn từng phần (`0`: giữ nguyên, `1`: chỉ xáo đáp án, `2`: chỉ xáo câu hỏi, `3`: xáo cả câu & đáp án) và chế độ tự động dàn gọn **≤ 4 trang A4** (`13pt → 12pt`).
+3. **Thiết lập mã đề**: Chọn mã bắt đầu, số mã đề, quy tắc trộn từng phần (`0`: giữ nguyên, `1`: chỉ xáo câu hỏi, `2`: chỉ xáo đáp án, `3`: xáo cả câu & đáp án) và chế độ tự động dàn gọn **≤ 4 trang A4** (`13pt → 12pt`).
 4. **Xuất gói đề thi (`_TNMaker.zip`)**:
    - `Đề gộp tất cả các mã đề.docx`
    - Từng file `Mã đề XXXX.docx` riêng lẻ

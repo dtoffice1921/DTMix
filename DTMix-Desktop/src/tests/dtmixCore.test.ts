@@ -674,3 +674,39 @@ test("Export auto-arranges 4 separate-paragraph options into 1 row (fixed tabs),
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MixingEngine rule 1 shuffles only question order, rule 2 shuffles only answers", () => {
+  const drafts: ImportedQuestionDraft[] = Array.from({ length: 12 }, (_, i) => ({
+    id: `r${i}`,
+    number: i + 1,
+    part: "Phần I",
+    type: "multipleChoice",
+    stem: `Câu ${i + 1}`,
+    options: ["A. một", "B. hai", "C. ba", "D. bốn"],
+    assertions: [],
+    answerText: "A",
+    mediaFileNames: [],
+    sourcePart: "Phần I",
+    sourceOrderInPart: i,
+    hasContentEdits: false,
+    hasStemEdits: false,
+  }));
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [questionsOnly] = makeVariants(drafts, 101, 1, true, { "Phần I": 1 });
+    for (const q of questionsOnly.questions) {
+      assert.deepEqual(q.options, ["A. một", "B. hai", "C. ba", "D. bốn"]);
+      assert.equal(q.answerText, "A");
+    }
+
+    const [answersOnly] = makeVariants(drafts, 101, 1, true, { "Phần I": 2 });
+    assert.deepEqual(
+      answersOnly.questions.map((q) => q.sourceNumber),
+      drafts.map((d) => d.number)
+    );
+    for (const q of answersOnly.questions) {
+      const correct = q.options.find((opt) => opt.startsWith(`${q.answerText}.`));
+      assert.equal(correct?.slice(3), "một");
+    }
+  }
+});

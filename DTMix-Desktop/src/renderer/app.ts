@@ -81,8 +81,8 @@ const DEFAULT_INFO: ImportedExamInfo = {
 
 const MIX_RULE_OPTIONS = [
   { value: 0, label: "0 · Giữ nguyên" },
-  { value: 1, label: "1 · Chỉ xáo đáp án" },
-  { value: 2, label: "2 · Chỉ xáo câu hỏi" },
+  { value: 1, label: "1 · Chỉ xáo câu hỏi" },
+  { value: 2, label: "2 · Chỉ xáo đáp án" },
   { value: 3, label: "3 · Xáo cả câu & đáp án" },
 ];
 
