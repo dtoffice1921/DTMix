@@ -1,5 +1,7 @@
 import JSZip from "jszip";
 import QRCode from "qrcode";
+import { encodeMonochromePNG } from "./pngEncoder";
+import { utf8ByteLength } from "./platform";
 import { MixedQuestion, MixedVariant } from "./types";
 import { escapeXml, samePart, uniquePreservingOrder } from "./xmlUtils";
 
@@ -75,17 +77,31 @@ export function buildTNMakerJSON(variants: MixedVariant[]): string {
   return `{${parts.join(",")}}`;
 }
 
+/** Renders a QR code (error correction M) as a black-on-white PNG. */
+export function renderQRCodePNG(text: string, opts: { scale: number; margin: number }): Uint8Array {
+  const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
+  const size = qr.modules.size;
+  const { scale, margin } = opts;
+  const dim = (size + margin * 2) * scale;
+  return encodeMonochromePNG(dim, dim, (x, y) => {
+    const col = Math.floor(x / scale) - margin;
+    const row = Math.floor(y / scale) - margin;
+    if (col < 0 || row < 0 || col >= size || row >= size) return false;
+    return Boolean(qr.modules.get(row, col));
+  });
+}
+
 export async function generateTNMakerQRCodes(
   variants: MixedVariant[]
-): Promise<Array<{ fileName: string; legacyName: string; data: Buffer }>> {
+): Promise<Array<{ fileName: string; legacyName: string; data: Uint8Array }>> {
   const chunks: MixedVariant[][] = [];
   let currentChunk: MixedVariant[] = [];
-  const baseHeaderBytes = Buffer.byteLength('{"success":true,"type":5}', "utf8");
+  const baseHeaderBytes = utf8ByteLength('{"success":true,"type":5}');
   let currentBytes = baseHeaderBytes;
   const maxQRPayloadBytes = 2200;
 
   for (const variant of variants) {
-    const entryBytes = Buffer.byteLength(tnMakerVariantEntry(variant), "utf8") + 1;
+    const entryBytes = utf8ByteLength(tnMakerVariantEntry(variant)) + 1;
     if (
       currentChunk.length === 0 ||
       (currentChunk.length < 24 && currentBytes + entryBytes <= maxQRPayloadBytes)
@@ -102,15 +118,10 @@ export async function generateTNMakerQRCodes(
     chunks.push(currentChunk);
   }
 
-  const outputs: Array<{ fileName: string; legacyName: string; data: Buffer }> = [];
+  const outputs: Array<{ fileName: string; legacyName: string; data: Uint8Array }> = [];
   for (let index = 0; index < chunks.length; index++) {
     const json = buildTNMakerJSON(chunks[index]);
-    const pngBuffer = await QRCode.toBuffer(json, {
-      type: "png",
-      errorCorrectionLevel: "M",
-      scale: 10,
-      margin: 2,
-    });
+    const pngBuffer = renderQRCodePNG(json, { scale: 10, margin: 2 });
     const fileName = chunks.length === 1 ? "QRCode_TNMaker.png" : `QRCode_TNMaker_${index + 1}.png`;
     const legacyName = `QrCode${index + 1}.png`;
     outputs.push({ fileName, legacyName, data: pngBuffer });
@@ -195,7 +206,7 @@ const ANSWER_WORKBOOK_RELS =
 const ANSWER_STYLES =
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Arial"/><family val="2"/></font><font><b/><sz val="11"/><name val="Arial"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
 
-export async function exportAnswerXLSXBuffer(variants: MixedVariant[]): Promise<Buffer> {
+export async function exportAnswerXLSXBuffer(variants: MixedVariant[]): Promise<Uint8Array> {
   const firstVariant = variants[0];
   if (!firstVariant) {
     throw new Error("Chưa có mã đề để xuất đáp án.");
@@ -213,5 +224,5 @@ export async function exportAnswerXLSXBuffer(variants: MixedVariant[]): Promise<
   zip.file("xl/_rels/workbook.xml.rels", ANSWER_WORKBOOK_RELS);
   zip.file("xl/styles.xml", ANSWER_STYLES);
   zip.file("xl/worksheets/sheet1.xml", sheet);
-  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }

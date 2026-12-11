@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { randomInt, randomUUID } from "./platform";
 import { ImportedQuestionDraft, MixedQuestion, MixedVariant } from "./types";
 import { detectPart, foldVietnamese } from "./wordImportService";
 
@@ -9,7 +9,7 @@ const LEADING_LABEL_REGEX = /^([A-Za-z])\s*[.):]/;
 function shuffleArray<T>(items: T[]): T[] {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
+    const j = randomInt(0, i + 1);
     const tmp = arr[i];
     arr[i] = arr[j];
     arr[j] = tmp;
@@ -53,7 +53,7 @@ export function relabel(values: string[], labels: string[], separator: string): 
 
 function mixPart(drafts: ImportedQuestionDraft[], rule: number): MixedQuestion[] {
   let working: MixedQuestion[] = drafts.map((draft) => ({
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     sourceDraftID: draft.id,
     sourceNumber: draft.number,
     number: draft.number,
@@ -167,7 +167,7 @@ export function makeVariants(
       return mixPart(source, rule);
     });
     variants.push({
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       code: startCode + offset,
       questions,
     });

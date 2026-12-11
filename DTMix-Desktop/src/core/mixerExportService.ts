@@ -1,6 +1,4 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { posixBasename, posixNormalize, randomUUID } from "./platform";
 import JSZip from "jszip";
 import {
   A4_FOUR_PAGE_CANDIDATES,
@@ -1309,7 +1307,7 @@ export function renderTemplateBody(
       mapped.length > 0
         ? mapped
         : part.questions.map((q) => ({
-            id: crypto.randomUUID(),
+            id: randomUUID(),
             sourceNumber: q.sourceNumber,
             number: q.sourceNumber,
             part: part.name,
@@ -1605,7 +1603,7 @@ interface TemplateExportContext {
 }
 
 async function prepareTemplateExportContext(
-  sourceBuffer: Buffer | Uint8Array,
+  sourceBuffer: Uint8Array | ArrayBuffer,
   variants: MixedVariant[],
   info: ExamExportInfo
 ): Promise<TemplateExportContext> {
@@ -1639,7 +1637,7 @@ async function prepareTemplateExportContext(
   const allFooters = footerRelationships(relationshipsXML);
   const primaryFooter = preferredFooterRelationship(allFooters, originalSection);
   const footerTarget = primaryFooter?.target ?? "footer1.xml";
-  const normalizedFooterEntry = path.posix.normalize(`word/${footerTarget}`);
+  const normalizedFooterEntry = posixNormalize(`word/${footerTarget}`);
   const originalFooterFile =
     normalizedFooterEntry.startsWith("word/") && !normalizedFooterEntry.includes("..")
       ? sourceZip.file(normalizedFooterEntry)
@@ -1702,15 +1700,15 @@ async function prepareTemplateExportContext(
 async function buildTemplateDocxBuffer(
   context: TemplateExportContext,
   renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>
-): Promise<Buffer> {
+): Promise<Uint8Array> {
   const outZip = new JSZip();
   const skipEntries = new Set<string>();
   for (const oldFooter of context.allFooters) {
-    const oldEntry = path.posix.normalize(`word/${oldFooter.target}`);
+    const oldEntry = posixNormalize(`word/${oldFooter.target}`);
     if (oldEntry.startsWith("word/") && !oldEntry.includes("..")) {
       skipEntries.add(oldEntry);
     }
-    const oldFileName = path.posix.basename(oldFooter.target);
+    const oldFileName = posixBasename(oldFooter.target);
     skipEntries.add(`word/_rels/${oldFileName}.rels`);
   }
 
@@ -1718,7 +1716,7 @@ async function buildTemplateDocxBuffer(
   context.sourceZip.forEach((relativePath, file) => {
     if (file.dir || skipEntries.has(relativePath)) return;
     copyPromises.push(
-      file.async("nodebuffer").then((buf) => {
+      file.async("uint8array").then((buf) => {
         outZip.file(relativePath, buf);
       })
     );
@@ -1746,7 +1744,7 @@ async function buildTemplateDocxBuffer(
   const headerEntries: Array<{ code: number; relationshipID: string; fileName: string }> = [];
   let additionalRelationships = "";
 
-  const footerBase = path.posix.basename(context.footerTarget);
+  const footerBase = posixBasename(context.footerTarget);
   const originalFooterRelsFile = context.sourceZip.file(`word/_rels/${footerBase}.rels`);
   const originalFooterRelsContent = originalFooterRelsFile
     ? await originalFooterRelsFile.async("string")
@@ -1761,7 +1759,7 @@ async function buildTemplateDocxBuffer(
       info.pageFitMode
     );
     const relationshipID = `rId${nextRelNumber++}`;
-    const fileName = `footer_mmix_${crypto.randomUUID().slice(0, 8)}_${index + 1}.xml`;
+    const fileName = `footer_mmix_${randomUUID().slice(0, 8)}_${index + 1}.xml`;
     footerEntries.push({ code, relationshipID, fileName });
     additionalRelationships += `<Relationship Id="${relationshipID}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="${fileName}"/>`;
 
@@ -1787,7 +1785,7 @@ async function buildTemplateDocxBuffer(
 
     if (needBlankFirstHeader) {
       const headerRelID = `rId${nextRelNumber++}`;
-      const headerFileName = `header_mmix_${crypto.randomUUID().slice(0, 8)}_${index + 1}.xml`;
+      const headerFileName = `header_mmix_${randomUUID().slice(0, 8)}_${index + 1}.xml`;
       headerEntries.push({ code, relationshipID: headerRelID, fileName: headerFileName });
       additionalRelationships += `<Relationship Id="${headerRelID}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="${headerFileName}"/>`;
       outZip.file(
@@ -1814,7 +1812,7 @@ async function buildTemplateDocxBuffer(
   if (contentTypesFile) {
     let ctXML = await contentTypesFile.async("string");
     for (const oldFooter of context.allFooters) {
-      const oldFileName = path.posix.basename(oldFooter.target);
+      const oldFileName = posixBasename(oldFooter.target);
       const partName = `/word/${escapeXml(oldFileName)}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       ctXML = ctXML.replace(new RegExp(`<Override\\b(?=[^>]*PartName="${partName}")[^>]*\\/>`), "");
     }
@@ -1898,7 +1896,7 @@ async function buildTemplateDocxBuffer(
     outZip.file("docProps/app.xml", updatedApp);
   }
 
-  return outZip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  return outZip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }
 
 function plainVariantBodyXML(
@@ -2019,7 +2017,7 @@ async function buildPlainDocxBuffer(
   variants: MixedVariant[],
   info: ExamExportInfo,
   profile: DocxLayoutProfile
-): Promise<Buffer> {
+): Promise<Uint8Array> {
   const a4SectPrBody = `<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="${profile.marginTopTwips}" w:right="${profile.marginRightTwips}" w:bottom="${profile.marginBottomTwips}" w:left="${profile.marginLeftTwips}" w:header="${profile.headerTwips}" w:footer="${profile.footerTwips}" w:gutter="0"/><w:pgNumType w:fmt="decimal" w:start="1"/>`;
   const breakSection = `<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/>${a4SectPrBody}</w:sectPr></w:pPr></w:p>`;
   const chunks = variants.map(
@@ -2042,36 +2040,35 @@ async function buildPlainDocxBuffer(
     "word/_rels/document.xml.rels",
     '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
   );
-  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }
 
 export async function exportTemplateDocxWithReport(
-  sourceFilePath: string,
+  sourceBytes: Uint8Array | ArrayBuffer,
   variants: MixedVariant[],
-  info: ExamExportInfo,
-  outputPath: string
-): Promise<DocxExportLayoutSummary> {
-  const sourceBuffer = await fs.promises.readFile(sourceFilePath);
-  const context = await prepareTemplateExportContext(sourceBuffer, variants, info);
-  const outBuf = await buildTemplateDocxBuffer(context, context.renderedBodies);
-  await fs.promises.writeFile(outputPath, outBuf);
-  return context.summary;
+  info: ExamExportInfo
+): Promise<{ docx: Uint8Array; summary: DocxExportLayoutSummary }> {
+  const context = await prepareTemplateExportContext(sourceBytes, variants, info);
+  const docx = await buildTemplateDocxBuffer(context, context.renderedBodies);
+  return { docx, summary: context.summary };
 }
 
-export async function exportPackageWithReport(opts: {
+/**
+ * Builds the full TNMaker package (combined DOCX, one DOCX per code, answer
+ * XLSX and QR PNGs) in memory. When the original Word file is supplied it is
+ * used as the layout template; otherwise a plain document is generated.
+ */
+export async function buildExportPackage(opts: {
   variants: MixedVariant[];
-  sourceName: string;
-  sourceFilePath: string | null;
+  sourceBytes: Uint8Array | ArrayBuffer | null;
   info: ExamExportInfo;
-  destinationZipPath: string;
-}): Promise<{ outputPath: string; summary: DocxExportLayoutSummary }> {
-  const { variants, sourceFilePath, info, destinationZipPath } = opts;
+}): Promise<{ zip: Uint8Array; summary: DocxExportLayoutSummary; entries: string[] }> {
+  const { variants, sourceBytes, info } = opts;
   const packageZip = new JSZip();
   let combinedSummary: DocxExportLayoutSummary;
 
-  if (sourceFilePath && fs.existsSync(sourceFilePath)) {
-    const sourceBuffer = await fs.promises.readFile(sourceFilePath);
-    const context = await prepareTemplateExportContext(sourceBuffer, variants, info);
+  if (sourceBytes && sourceBytes.byteLength > 0) {
+    const context = await prepareTemplateExportContext(sourceBytes, variants, info);
     combinedSummary = context.summary;
 
     const combinedBuf = await buildTemplateDocxBuffer(context, context.renderedBodies);
@@ -2109,12 +2106,12 @@ export async function exportPackageWithReport(opts: {
     packageZip.file(qr.legacyName, qr.data);
   }
 
-  const finalZipBuf = await packageZip.generateAsync({
-    type: "nodebuffer",
+  const entries = Object.keys(packageZip.files).sort();
+  const zip = await packageZip.generateAsync({
+    type: "uint8array",
     compression: "DEFLATE",
   });
-  await fs.promises.writeFile(destinationZipPath, finalZipBuf);
-  return { outputPath: destinationZipPath, summary: combinedSummary };
+  return { zip, summary: combinedSummary, entries };
 }
 
 export function defaultExamInfo(): ExamExportInfo {
