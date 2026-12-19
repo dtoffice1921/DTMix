@@ -8,7 +8,7 @@ import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import sax from "sax";
 import { makeVariants, partRank } from "../core/mixingEngine";
-import { defaultExamInfo } from "../core/mixerExportService";
+import { buildExportPackage, defaultExamInfo } from "../core/mixerExportService";
 import { exportPackageWithReport, exportTemplateDocxWithReport } from "./nodeFileExport";
 import {
   getDraftWarning,
@@ -33,6 +33,7 @@ import {
   makeTNMakerAnswerString,
   renderQRCodePNG,
 } from "../core/xlsxQrExport";
+import { topLevelXMLBlocks, visibleText } from "../core/xmlUtils";
 
 function decodeQRCodePNG(png: Uint8Array): string | null {
   const image = PNG.sync.read(Buffer.from(png));
@@ -471,6 +472,52 @@ test("Export pipeline outputs valid template DOCX, XLSX answers, TNMaker PNG QR 
     assert.ok(plainZip.file("Mã đề 101.docx"));
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("topLevelXMLBlocks terminates on page breaks and soft line breaks", () => {
+  const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+  const softBreak = "<w:p><w:r><w:t>Dòng một</w:t><w:br/><w:t>dòng hai</w:t></w:r></w:p>";
+  const stuckOptions = "<w:p><w:r><w:t>A. Một</w:t><w:br/><w:t>B. Hai</w:t></w:r></w:p>";
+  const last = p(r("Câu 2: Cuối"));
+  const blocks = topLevelXMLBlocks(
+    p(r("Câu 1: Đầu")) + pageBreak + softBreak + stuckOptions + last
+  );
+  assert.deepEqual(
+    blocks.map((b) => visibleText(b).trim()),
+    ["Câu 1: Đầu", "", "Dòng một dòng hai", "A. Một", "B. Hai", "Câu 2: Cuối"]
+  );
+  assert.equal(blocks[1], pageBreak);
+  assert.equal(blocks[5], last);
+});
+
+test("Export finishes when the Word file contains page breaks and soft line breaks", async () => {
+  const buf = await buildDocxBufferFromBodyXML(
+    [
+      p(r("PHẦN I. Trắc nghiệm")),
+      "<w:p><w:r><w:t>Câu 1: Lực là gì?</w:t><w:br/><w:t>Chọn câu đúng.</w:t></w:r></w:p>",
+      p(r("A. Một")),
+      p(r("B. Hai", { underline: true })),
+      p(r("C. Ba")),
+      p(r("D. Bốn")),
+      p(r("PHẦN III. Trả lời ngắn")),
+      p(r("Câu 2: Kết quả bằng bao nhiêu?")),
+      p(r("Đáp án: 3,5")),
+      '<w:p><w:r><w:br w:type="page"/></w:r></w:p>',
+    ].join("")
+  );
+  const { drafts } = await parseDocxBuffer(buf, "NgatTrang.docx");
+  assert.equal(drafts.length, 2);
+  const variants = makeVariants(drafts, 1001, 3, true, { "Phần I": 3, "Phần III": 3 });
+  const { zip } = await buildExportPackage({ variants, sourceBytes: buf, info: defaultExamInfo() });
+  const pkg = await JSZip.loadAsync(zip);
+  for (const code of [1001, 1002, 1003]) {
+    const docx = await JSZip.loadAsync(await pkg.file(`Mã đề ${code}.docx`)!.async("uint8array"));
+    const xml = await docx.file("word/document.xml")!.async("string");
+    assertValidXml(xml);
+    const text = visibleText(xml);
+    assert.ok(text.includes("Lực là gì?") && text.includes("Chọn câu đúng."));
+    assert.ok(text.includes("Kết quả bằng bao nhiêu?"));
   }
 });
 

@@ -335,7 +335,10 @@ function splitParagraphAtSoftBreaks(block: string): string[] {
 }
 
 export function topLevelXMLBlocks(xml: string): string[] {
-  XML_TOKEN_REGEX.lastIndex = 0;
+  // Needs its own regex: pushNormalized() ends up in splitParagraphAtSoftBreaks(),
+  // which also scans with XML_TOKEN_REGEX and leaves lastIndex at 0. Sharing it
+  // restarts this loop from the beginning forever on any paragraph with a <w:br>.
+  const tokenRegex = new RegExp(XML_TOKEN_REGEX.source, XML_TOKEN_REGEX.flags);
   const stack: string[] = [];
   let blockStart: number | null = null;
   const blocks: string[] = [];
@@ -348,7 +351,7 @@ export function topLevelXMLBlocks(xml: string): string[] {
   };
 
   let m: RegExpExecArray | null;
-  while ((m = XML_TOKEN_REGEX.exec(xml)) !== null) {
+  while ((m = tokenRegex.exec(xml)) !== null) {
     const token = m[0];
     const name = m[1];
     if (token.startsWith("</")) {
