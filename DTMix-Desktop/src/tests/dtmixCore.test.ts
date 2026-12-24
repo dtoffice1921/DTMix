@@ -734,7 +734,7 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
     const tableHeader = `<w:tbl><w:tr><w:tc>${p(r("Môn thi: Vật lí"))}</w:tc><w:tc>${p(r("Thời gian: 45 PHÚT"))}</w:tc></w:tr></w:tbl>`;
     const longFiller = "Nội dung rất dài về dao động cơ học, con lắc lò xo, con lắc đơn và sóng cơ trong môi trường đàn hồi đẳng hướng ".repeat(5);
     const questionsXml: string[] = [];
-    for (let i = 1; i <= 24; i++) {
+    for (let i = 1; i <= 19; i++) {
       questionsXml.push(p(r(`Câu ${i}: ${longFiller}`)));
       questionsXml.push(p(r("A. Phương án thứ nhất dài vừa phải để đo chiều rộng dòng   ") + r("B. Phương án đúng", { underline: true })));
       questionsXml.push(p(r("C. Phương án thứ ba cũng dài vừa phải   D. Phương án thứ tư")));
@@ -753,7 +753,7 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
     await fs.promises.writeFile(templatePath, templateBuf);
 
     const parsed = await parseDocxBuffer(templateBuf, "LongTemplate.docx");
-    assert.ok(parsed.drafts.length >= 24);
+    assert.ok(parsed.drafts.length >= 19);
 
     const variants = makeVariants(parsed.drafts, 201, 2, true, { "Phần I": 3 });
     const info = defaultExamInfo();
@@ -764,6 +764,7 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
     const outPath = path.join(tmpDir, "LongOut.docx");
     const summary = await exportTemplateDocxWithReport(templatePath, variants, info, outPath);
     assert.equal(summary.chosenFontSizePt, 12);
+    assert.ok(summary.variantEstimatedPages.every((v) => v.pages <= 4));
 
     const outZip = await JSZip.loadAsync(await fs.promises.readFile(outPath));
     const docXml = await outZip.file("word/document.xml")!.async("string");
@@ -925,6 +926,96 @@ test("Options set in a table are exported on tabs, in 1, 2 or 4 lines by their l
     assert.deepEqual(after("Câu ngắn?"), ["ABCD"]);
     assert.deepEqual(after("Câu vừa?"), ["AB", "CD"]);
     assert.deepEqual(after("Câu dài?"), ["A", "B", "C", "D"]);
+  }
+});
+
+test("An exam too long for four pages is set in roomy 13pt, a shorter one is squeezed to fit", async () => {
+  const exam = (questions: number) =>
+    [
+      p(r("PHẦN I. Trắc nghiệm")),
+      ...Array.from({ length: questions }, (_, i) =>
+        p(r(`Câu ${i + 1}: ${"Nội dung câu hỏi khá dài. ".repeat(8)}số ${i + 1}?`)) +
+        ["A", "B", "C", "D"].map((l) => p(r(`${l}. ${"phương án trả lời ".repeat(4)}${l}${i}`))).join("")
+      ),
+    ].join("");
+  const lengthened = async (questions: number, withTemplate: boolean) => {
+    const { summary } = await exportedLines(exam(questions), { withTemplate });
+    return { size: summary.chosenFontSizePt, pages: Math.max(...summary.variantEstimatedPages.map((v) => v.pages)) };
+  };
+  for (const withTemplate of [true, false]) {
+    assert.deepEqual(await lengthened(10, withTemplate), { size: 13, pages: 2 });
+    assert.deepEqual(await lengthened(28, withTemplate), { size: 12, pages: 4 });
+    const long = await lengthened(60, withTemplate);
+    assert.equal(long.size, 13);
+    assert.ok(long.pages > 4);
+  }
+});
+
+test("Pictures and their captions are centred, sentences about a figure are not", async () => {
+  const centred = (text: string) => p(r(text), '<w:jc w:val="center"/>');
+  const captions = [
+    "Hình 2. Đồ thị biểu diễn sự phụ thuộc của gia tốc vào hợp lực trong thí nghiệm.",
+    "Hình 1.3: Đồ thị vận tốc – thời gian (v – t) của ô tô khi hãm phanh",
+  ];
+  const sentence = "Hình 2 mô tả đồ thị vận tốc theo thời gian của một ô tô chạy trên đường thẳng.";
+  const own = "Trích từ sách giáo khoa Vật lí 10, bộ Kết nối tri thức với cuộc sống.";
+  const { combined } = await exportedLines(
+    [
+      p(r("PHẦN I. Trắc nghiệm")),
+      p(r("Câu 1: Hỏi?")), p(r(captions[0])), p(r(captions[1])), p(r(sentence)), centred(own),
+      ...["A. 1", "B. 2", "C. 3", "D. 4"].map((o) => p(r(o))),
+    ].join("")
+  );
+  const xml = await combined.file("word/document.xml")!.async("string");
+  const alignments = (text: string) =>
+    topLevelXMLBlocks(xml.slice(xml.indexOf("<w:body>") + 8, xml.lastIndexOf("<w:sectPr")))
+      .filter((block) => visibleText(block).trim() === text)
+      .map((block) => block.match(/<w:jc w:val="(\w+)"/)?.[1]);
+  for (const text of [...captions, own]) assert.deepEqual(new Set(alignments(text)), new Set(["center"]), text);
+  assert.deepEqual(new Set(alignments(sentence)), new Set(["both"]));
+});
+
+test("Questions that open with 'Chọn' are not taken for the answer of the one before", async () => {
+  const numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+  const options = (right: number) =>
+    ["A. một", "B. hai", "C. ba", "D. bốn"].map((o, i) => p(r(o, { underline: i === right })));
+  const stems = ["Vật nào sau đây đứng yên?", "Chọn câu đúng.", "Chọn cụm từ phù hợp:", "Chọn phát biểu sai về lực."];
+  const body = [p(r("PHẦN I. Trắc nghiệm")), ...stems.flatMap((s, i) => [p(r(s), numbered), ...options(i)])];
+  const { drafts } = await parseDocxBuffer(await buildDocxBufferFromBodyXML(body.join("")), "De.docx");
+  assert.deepEqual(drafts.map((d) => d.stem), stems);
+  assert.deepEqual(drafts.map((d) => d.answerText), ["A", "B", "C", "D"]);
+  // An answer on a line of its own is still read as one.
+  const answered = [p(r("Câu 1: Hỏi?")), ...["A. 1", "B. 2", "C. 3", "D. 4"].map((o) => p(r(o))), p(r("Chọn C."))];
+  const plain = await parseDocxBuffer(await buildDocxBufferFromBodyXML(answered.join("")), "De.docx");
+  assert.deepEqual(plain.drafts.map((d) => d.answerText), ["C"]);
+});
+
+test("Each question is printed with its own answer even when import and template count differently", async () => {
+  const names = ["lực", "khối lượng", "gia tốc", "vận tốc", "quãng đường"];
+  const body = [
+    p(r("Nội dung: Động lực học")),
+    p(r("PHẦN I. Trắc nghiệm")),
+    ...names.flatMap((name, i) => [
+      p(r(`Câu ${i + 1}: Đơn vị của ${name} là gì?`)),
+      ...["đúng", "sai một", "sai hai", "sai ba"].map((o, k) =>
+        p(r(`${"ABCD"[k]}. ${o} của ${name}`, { underline: k === 0 }))
+      ),
+    ]),
+  ];
+  const source = await buildDocxBufferFromBodyXML(body.join(""));
+  const { drafts } = await parseDocxBuffer(source, "De.docx");
+  assert.equal(drafts.length, names.length, "text above the first part is not a question");
+  for (const shift of [0, 1, -1]) {
+    const shifted = drafts.map((d) => ({ ...d, sourceOrderInPart: Math.max(0, d.sourceOrderInPart + shift) }));
+    const variants = makeVariants(shifted, 101, 1, true, { "Phần I": 3 });
+    const { zip } = await buildExportPackage({ variants, sourceBytes: source, info: defaultExamInfo() });
+    const docx = await JSZip.loadAsync(await (await JSZip.loadAsync(zip)).file("Mã đề 101.docx")!.async("uint8array"));
+    const text = visibleText(await docx.file("word/document.xml")!.async("string"));
+    for (const question of variants[0].questions) {
+      const name = question.stem.match(/của (.*) là gì/)![1];
+      const own = text.slice(text.indexOf(`Đơn vị của ${name} là`)).split("Câu ")[0];
+      assert.match(own, new RegExp(`${question.answerText}\\.\\s*đúng của ${name}`), `shift ${shift}`);
+    }
   }
 });
 

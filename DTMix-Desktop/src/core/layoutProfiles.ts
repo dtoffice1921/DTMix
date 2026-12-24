@@ -1,5 +1,4 @@
 import { DocxLayoutProfile, DocxPageFitMode } from "./types";
-import { visibleText } from "./xmlUtils";
 
 export const STANDARD_13PT: DocxLayoutProfile = {
   fontSizePt: 13,
@@ -338,11 +337,6 @@ export function blankPageSection(examSection: string, blankRefs = ""): string {
   );
 }
 
-const EXTENT_CY_REGEX = /<wp:extent\b[^>]*\bcy="(\d+)"/g;
-const STYLE_HEIGHT_PT_REGEX = /height\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*pt/gi;
-const TR_BLOCK_REGEX = /<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g;
-const TC_BLOCK_REGEX = /<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g;
-const P_BLOCK_REGEX = /<w:p\b[^>]*>[\s\S]*?<\/w:p>|<w:p\b[^>]*\/>/g;
 const XML_TOKEN_SIMPLE_REGEX = /<\/?([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^<>]*?)?\/?>/g;
 
 export function extractRawTopLevelBlocks(xml: string): string[] {
@@ -377,140 +371,4 @@ export function extractRawTopLevelBlocks(xml: string): string[] {
     blocks.push(xml.slice(blockStart));
   }
   return blocks;
-}
-
-export function estimateA4PageCount(
-  xml: string,
-  sectionXML: string,
-  profile: DocxLayoutProfile
-): number {
-  const pgSz = sectionXML.match(/<w:pgSz\b[^>]*\/>/)?.[0] ?? null;
-  const pgMar = sectionXML.match(/<w:pgMar\b[^>]*\/>/)?.[0] ?? null;
-  const pageWidthTwips = (pgSz ? intAttribute("w:w", pgSz) : null) ?? 11906;
-  const pageHeightTwips = (pgSz ? intAttribute("w:h", pgSz) : null) ?? 16838;
-  const topTwips = (pgMar ? intAttribute("w:top", pgMar) : null) ?? profile.marginTopTwips;
-  const bottomTwips = (pgMar ? intAttribute("w:bottom", pgMar) : null) ?? profile.marginBottomTwips;
-  const leftTwips = (pgMar ? intAttribute("w:left", pgMar) : null) ?? profile.marginLeftTwips;
-  const rightTwips = (pgMar ? intAttribute("w:right", pgMar) : null) ?? profile.marginRightTwips;
-  const gutterTwips = (pgMar ? intAttribute("w:gutter", pgMar) : null) ?? 0;
-
-  const contentWidthPt = Math.max(300.0, (pageWidthTwips - leftTwips - rightTwips - gutterTwips) / 20.0);
-  const contentHeightPt = Math.max(500.0, (pageHeightTwips - topTwips - bottomTwips) / 20.0);
-  const fontSizePt = Math.max(12, profile.fontSizePt);
-  const defaultLineScale = Math.max(240, profile.lineSpacing240) / 240.0;
-  const defaultLineHeightPt = fontSizePt * 1.15 * defaultLineScale;
-  const avgCharWidthPt = fontSizePt * 0.48;
-
-  const visualExtraHeightPt = (fragment: string): number => {
-    let extraPt = 0;
-    if (fragment.includes("<wp:extent")) {
-      EXTENT_CY_REGEX.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = EXTENT_CY_REGEX.exec(fragment)) !== null) {
-        const emu = parseFloat(m[1]);
-        if (!Number.isNaN(emu)) {
-          extraPt = Math.max(extraPt, Math.min(contentHeightPt * 0.65, emu / 12700.0));
-        }
-      }
-    }
-    if (fragment.includes("height")) {
-      STYLE_HEIGHT_PT_REGEX.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = STYLE_HEIGHT_PT_REGEX.exec(fragment)) !== null) {
-        const pt = parseFloat(m[1]);
-        if (!Number.isNaN(pt)) {
-          extraPt += Math.min(contentHeightPt * 0.65, pt);
-        }
-      }
-    }
-    const mathCount = Math.max(0, fragment.split("<m:oMath").length - 1);
-    if (mathCount > 0) extraPt += mathCount * 3.0;
-    return extraPt;
-  };
-
-  const paragraphHeightPt = (pXML: string, availableWidthPt: number): number => {
-    let beforePt = 0;
-    let afterPt = 0;
-    let lineHeight = defaultLineHeightPt;
-    let indentPt = 0;
-
-    if (pXML.includes("<w:spacing")) {
-      const sp = pXML.match(/<w:spacing\b[^>]*\/>/)?.[0];
-      if (sp) {
-        const b = intAttribute("w:before", sp);
-        const a = intAttribute("w:after", sp);
-        const l = intAttribute("w:line", sp);
-        if (b !== null) beforePt = b / 20.0;
-        if (a !== null) afterPt = a / 20.0;
-        if (l !== null) {
-          lineHeight = Math.max(fontSizePt * 1.15, (fontSizePt * 1.15 * Math.max(240, l)) / 240.0);
-        }
-      }
-    }
-    if (pXML.includes("<w:ind")) {
-      const ind = pXML.match(/<w:ind\b[^>]*\/>/)?.[0];
-      if (ind) {
-        indentPt += (intAttribute("w:left", ind) ?? 0) / 20.0;
-        indentPt += (intAttribute("w:right", ind) ?? 0) / 20.0;
-      }
-    }
-
-    const effectiveWidthPt = Math.max(80.0, availableWidthPt - indentPt);
-    const charsPerLine = Math.max(12.0, Math.floor(effectiveWidthPt / avgCharWidthPt));
-    const tabCount = pXML.includes("<w:tab") ? Math.max(0, pXML.split("<w:tab/>").length - 1) : 0;
-    const explicitBreaks = pXML.includes("<w:br") ? Math.max(0, pXML.split("<w:br/>").length - 1) : 0;
-    const hasVisual = pXML.includes("<w:drawing") || pXML.includes("<w:pict");
-    const rawText = visibleText(pXML).trim();
-
-    let lines = 1.0;
-    if (rawText.length > 0) {
-      const factor = tabCount >= 2 ? 1.08 : 1.0;
-      const chars = rawText.length * factor;
-      lines = Math.max(1.0, Math.ceil(chars / charsPerLine)) + explicitBreaks;
-    } else if (explicitBreaks > 0) {
-      lines = 1 + explicitBreaks;
-    }
-    let total = beforePt + afterPt + lines * lineHeight;
-    if (hasVisual || pXML.includes("<m:oMath")) {
-      total = Math.max(total, beforePt + afterPt + lineHeight + visualExtraHeightPt(pXML));
-    }
-    if (pXML.includes("<w:keepNext")) {
-      total += 4.0;
-    }
-    return total;
-  };
-
-  const tableHeightPt = (tblXML: string): number => {
-    let totalTableHeight = 6.0;
-    const rows = tblXML.match(TR_BLOCK_REGEX) ?? [];
-    for (const rowXML of rows) {
-      const cells = rowXML.match(TC_BLOCK_REGEX) ?? [];
-      const colCount = Math.max(1, cells.length);
-      let maxCellHeight = defaultLineHeightPt + 6.0;
-      for (const cellXML of cells) {
-        const tcWTag = cellXML.match(/<w:tcW\b[^>]*\bw:w="\d+"/)?.[0];
-        const cellWidthPt = tcWTag
-          ? Math.max(60.0, (intAttribute("w:w", tcWTag) ?? 2000) / 20.0)
-          : contentWidthPt / colCount;
-        let cellHeight = 4.0;
-        const ps = cellXML.match(P_BLOCK_REGEX) ?? [];
-        for (const p of ps) {
-          cellHeight += paragraphHeightPt(p, cellWidthPt - 8.0);
-        }
-        maxCellHeight = Math.max(maxCellHeight, cellHeight);
-      }
-      totalTableHeight += maxCellHeight;
-    }
-    return totalTableHeight;
-  };
-
-  let accumulatedPt = 0.0;
-  for (const block of extractRawTopLevelBlocks(xml)) {
-    if (block.startsWith("<w:tbl")) {
-      accumulatedPt += tableHeightPt(block);
-    } else if (block.startsWith("<w:p")) {
-      accumulatedPt += paragraphHeightPt(block, contentWidthPt);
-    }
-  }
-  return Math.max(1, Math.ceil(accumulatedPt / contentHeightPt));
 }

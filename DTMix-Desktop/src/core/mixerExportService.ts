@@ -7,7 +7,6 @@ import {
   blankPageSection,
   defaultA4SectionXML,
   columnTextWidth,
-  estimateA4PageCount,
   snugProfile,
   rightTextMargin,
   sectionBreak,
@@ -1336,6 +1335,55 @@ function renderQuestion(
   return output;
 }
 
+function wordsOf(text: string): Set<string> {
+  const plain = text.normalize("NFC").replace(/\[Công thức\]/g, " ").toLowerCase();
+  return new Set(plain.match(/[\p{L}\p{N}]+/gu) ?? []);
+}
+
+const templateWords = new WeakMap<TemplateQuestion, Set<string>>();
+
+/** How much of their wording two questions share, from 0 to 1. */
+function likeness(question: TemplateQuestion, words: Set<string>): number {
+  let own = templateWords.get(question);
+  if (!own) {
+    own = wordsOf(question.blocks.map((block) => visibleText(block)).join(" "));
+    templateWords.set(question, own);
+  }
+  if (own.size === 0 || words.size === 0) return 0;
+  let shared = 0;
+  for (const word of words) if (own.has(word)) shared += 1;
+  return (2 * shared) / (own.size + words.size);
+}
+
+/** Below this, two questions only have everyday words in common. */
+const MIN_LIKENESS = 0.5;
+
+/**
+ * The question of the source file that a mixed question was imported from. Its
+ * place in the part is only a hint: should the import have read one question more
+ * or less than there is here, every later one would be printed with the answer key
+ * of its neighbour.
+ */
+function sourceQuestion(questions: TemplateQuestion[], mixed: MixedQuestion): TemplateQuestion | null {
+  const expected = mixed.sourceOrderInPart;
+  const words = wordsOf([mixed.stem, ...mixed.options, ...mixed.assertions].join(" "));
+  let best: TemplateQuestion | null = null;
+  let bestLikeness = 0;
+  let bestDistance = 0;
+  questions.forEach((question, index) => {
+    const score = likeness(question, words);
+    const distance = Math.abs(index - expected);
+    if (score > bestLikeness || (score === bestLikeness && distance < bestDistance)) {
+      best = question;
+      bestLikeness = score;
+      bestDistance = distance;
+    }
+  });
+  if (bestLikeness >= MIN_LIKENESS) return best;
+  // A question made of pictures alone has no words to go by.
+  return words.size <= 4 ? (questions[expected] ?? null) : null;
+}
+
 export function renderTemplateBody(
   body: string,
   variant: MixedVariant | null,
@@ -1411,6 +1459,10 @@ export function renderTemplateBody(
       chunks.push(...part.leadingBlocks);
     }
     const mapped = variant.questions.filter((q) => samePart(q.part, part.name));
+    // The import counts through all parts of the same name.
+    const questionsOfPart = template.parts
+      .filter((other) => samePart(other.name, part.name))
+      .flatMap((other) => other.questions);
     const selectedQuestions: MixedQuestion[] =
       mapped.length > 0
         ? mapped
@@ -1434,11 +1486,8 @@ export function renderTemplateBody(
 
     for (const mixedQuestion of selectedQuestions) {
       let source: TemplateQuestion | null = null;
-      if (
-        mixedQuestion.sourceOrderInPart >= 0 &&
-        mixedQuestion.sourceOrderInPart < part.questions.length
-      ) {
-        source = part.questions[mixedQuestion.sourceOrderInPart];
+      if (mixedQuestion.sourceOrderInPart >= 0) {
+        source = sourceQuestion(questionsOfPart, mixedQuestion);
       } else {
         source =
           part.questions.find((q) => q.sourceNumber === mixedQuestion.sourceNumber) ??
@@ -1610,35 +1659,59 @@ function ensureBodyExamPageCount(xml: string, pageCount = 4, fontHalfPoints = 24
   return xml;
 }
 
-interface PageFit {
-  /** Some code takes more than the four pages asked for. */
-  isTooLong: boolean;
-  /**
-   * Codes that fill their last page so well that another word processor would
-   * start a new one, and show a different count than the one printed.
-   */
-  closeCalls: number;
+/** The exams of all codes in one layout. */
+interface LaidOutExams {
+  profile: DocxLayoutProfile;
+  section: string;
+  exams: string[];
 }
 
-function measureFit(
-  exams: string[],
-  sectionXML: string,
-  profile: DocxLayoutProfile,
-  stylesXML: string,
-  fitMode: ExamExportInfo["pageFitMode"]
-): PageFit {
-  const fit: PageFit = { isTooLong: false, closeCalls: 0 };
-  for (const exam of exams) {
-    const pages = countExamPages(exam, sectionXML, profile, stylesXML);
-    if (fitMode === "fit4A4Pages" && pages > 4) fit.isTooLong = true;
-    if (countExamPages(exam, sectionXML, profile, stylesXML, PAGE_HEADROOM) !== pages) fit.closeCalls += 1;
+function fitsFourPages({ exams, section, profile }: LaidOutExams, stylesXML: string): boolean {
+  return exams.every((exam) => countExamPages(exam, section, profile, stylesXML) <= 4);
+}
+
+/**
+ * Codes that fill their last page so well that another word processor would
+ * start a new one, and show a different count than the one printed.
+ */
+function closeCalls({ exams, section, profile }: LaidOutExams, stylesXML: string): number {
+  return exams.filter(
+    (exam) =>
+      countExamPages(exam, section, profile, stylesXML, PAGE_HEADROOM) !==
+      countExamPages(exam, section, profile, stylesXML)
+  ).length;
+}
+
+/**
+ * The first candidate that keeps every code within four pages. An exam too long
+ * even for the last one, set snugly, gets the first: with four pages out of
+ * reach, small print would gain nothing.
+ */
+function chooseLayout(
+  fitMode: ExamExportInfo["pageFitMode"],
+  layOut: (profile: DocxLayoutProfile) => LaidOutExams,
+  stylesXML: string
+): LaidOutExams {
+  let chosen: LaidOutExams | null = null;
+  if (fitMode === "preserveTemplate") {
+    chosen = layOut(PRESERVE_TEMPLATE_PROFILE);
+  } else {
+    const smallest = A4_FOUR_PAGE_CANDIDATES[A4_FOUR_PAGE_CANDIDATES.length - 1];
+    for (const candidate of [...A4_FOUR_PAGE_CANDIDATES, snugProfile(smallest)]) {
+      const layout = layOut(candidate);
+      if (!fitsFourPages(layout, stylesXML)) continue;
+      chosen = layout;
+      break;
+    }
   }
-  return fit;
-}
+  const isWithinFour = chosen !== null && fitMode === "fit4A4Pages";
+  chosen ??= layOut(A4_FOUR_PAGE_CANDIDATES[0]);
 
-function isBetterFit(fit: PageFit, other: PageFit): boolean {
-  if (fit.isTooLong !== other.isTooLong) return !fit.isTooLong;
-  return fit.closeCalls < other.closeCalls;
+  const calls = closeCalls(chosen, stylesXML);
+  if (calls === 0) return chosen;
+  const snug = layOut(snugProfile(chosen.profile));
+  if (isWithinFour && !fitsFourPages(snug, stylesXML)) return chosen;
+  return closeCalls(snug, stylesXML) < calls ? snug : chosen;
 }
 
 function selectUniformTemplateProfile(opts: {
@@ -1651,60 +1724,36 @@ function selectUniformTemplateProfile(opts: {
   stylesXML: string;
 }): {
   profile: DocxLayoutProfile;
-  renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>;
+  renderedBodies: Array<{ code: number; body: string }>;
 } {
   const { body, parsedTemplate, variants, codes, info, originalSection, stylesXML } = opts;
   const sourceTextSizePt = defaultTextSize(stylesXML);
-  const candidates =
-    info.pageFitMode === "preserveTemplate" ? [PRESERVE_TEMPLATE_PROFILE] : A4_FOUR_PAGE_CANDIDATES;
 
-  const render = (candidate: DocxLayoutProfile, canStop: (pages: number) => boolean) => {
+  const layOut = (profile: DocxLayoutProfile): LaidOutExams => {
     const section = adjustedSectionProperties(originalSection, {
       footerID: "rId0",
       headerID: null,
       startsAtOne: true,
-      profile: candidate,
+      profile,
       fitMode: info.pageFitMode,
     });
-    const renderedBodies: Array<{ code: number; body: string; estimatedPages: number }> = [];
-    for (const code of codes) {
-      const variant = variants.find((v) => v.code === code) ?? null;
-      const renderedBody = renderTemplateBody(
+    const exams = codes.map((code) =>
+      renderTemplateBody(
         body,
-        variant,
+        variants.find((v) => v.code === code) ?? null,
         info,
         code,
-        candidate,
+        profile,
         section,
         parsedTemplate,
         sourceTextSizePt
-      );
-      const estimatedPages = estimateA4PageCount(renderedBody, section, candidate);
-      renderedBodies.push({ code, body: renderedBody, estimatedPages });
-      if (canStop(estimatedPages)) break;
-    }
-    return { profile: candidate, section, renderedBodies };
+      )
+    );
+    return { profile, section, exams };
   };
 
-  const measure = ({ profile, section, renderedBodies }: ReturnType<typeof render>) =>
-    measureFit(renderedBodies.map((r) => r.body), section, profile, stylesXML, info.pageFitMode);
-
-  // The smallest layout is the last resort, whether or not it fits.
-  const smallest = candidates[candidates.length - 1];
-  let chosen: ReturnType<typeof render> | null = null;
-  for (const candidate of candidates.slice(0, -1)) {
-    const rendered = render(candidate, (pages) => pages > 4);
-    if (rendered.renderedBodies.every((r) => r.estimatedPages <= 4)) {
-      chosen = rendered;
-      break;
-    }
-  }
-  chosen ??= render(smallest, () => false);
-
-  const measured = measure(chosen);
-  if (!measured.isTooLong && measured.closeCalls === 0) return chosen;
-  const snug = render(snugProfile(chosen.profile), () => false);
-  return isBetterFit(measure(snug), measured) ? snug : chosen;
+  const { profile, exams } = chooseLayout(info.pageFitMode, layOut, stylesXML);
+  return { profile, renderedBodies: codes.map((code, i) => ({ code, body: exams[i] })) };
 }
 
 interface RenderedExam {
@@ -2140,27 +2189,12 @@ function selectUniformPlainProfile(
   variants: MixedVariant[],
   info: ExamExportInfo
 ): DocxLayoutProfile {
-  const candidates =
-    info.pageFitMode === "preserveTemplate" ? [PRESERVE_TEMPLATE_PROFILE] : A4_FOUR_PAGE_CANDIDATES;
-  const fits = (candidate: DocxLayoutProfile) =>
-    variants.every((v) => {
-      const body = plainVariantBodyXML(v, info, candidate);
-      return estimateA4PageCount(body, defaultA4SectionXML(candidate), candidate) <= 4;
-    });
-  const chosen = candidates.find(fits) ?? candidates[candidates.length - 1];
-
-  const measure = (profile: DocxLayoutProfile) =>
-    measureFit(
-      variants.map((v) => plainVariantBodyXML(v, info, profile)),
-      defaultA4SectionXML(profile),
-      profile,
-      "",
-      info.pageFitMode
-    );
-  const measured = measure(chosen);
-  if (!measured.isTooLong && measured.closeCalls === 0) return chosen;
-  const snug = snugProfile(chosen);
-  return isBetterFit(measure(snug), measured) ? snug : chosen;
+  const layOut = (profile: DocxLayoutProfile): LaidOutExams => ({
+    profile,
+    section: defaultA4SectionXML(profile),
+    exams: variants.map((v) => plainVariantBodyXML(v, info, profile)),
+  });
+  return chooseLayout(info.pageFitMode, layOut, "").profile;
 }
 
 async function buildPlainDocxBuffer(

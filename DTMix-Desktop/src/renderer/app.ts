@@ -1184,7 +1184,11 @@ function renderExportModal(): string {
       ? `<div class="notice-box" style="margin-top:0;">
           <strong>Cảnh báo số trang:</strong> Có ${overflowPages.length} mã đề ước lượng vượt quá 4 trang A4 (${overflowPages
             .map((p) => `Mã ${p.code}: ~${p.pages} trang`)
-            .join(", ")}). Bạn nên kiểm tra lại trong Word trước khi in.
+            .join(", ")}).${
+            modal.summary.layoutMode === "fit4A4Pages"
+              ? ` Đề quá dài để dàn vừa 4 trang nên được giữ cỡ chữ ${modal.summary.chosenFontSizePt}pt cho dễ đọc.`
+              : ""
+          } Bạn nên kiểm tra lại trong Word trước khi in.
         </div>`
       : `<div class="variant-status">Tất cả mã đề đều gọn trong ≤ 4 trang A4 (cỡ chữ ${modal.summary.chosenFontSizePt}pt).</div>`;
 

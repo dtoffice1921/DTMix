@@ -11,9 +11,8 @@ import {
 
 /**
  * Counts the pages Word will lay an exam out on, by breaking its text into
- * lines and its lines into pages. estimateA4PageCount deliberately errs on the
- * high side to pick a font size that fits; this one decides whether the count
- * is odd or even, so it must not lean either way.
+ * lines and its lines into pages. The count is printed on the exam and decides
+ * whether a blank page follows it, so it must not lean either way.
  */
 
 /** How far Word narrows the spaces of a justified line to fit one more word in. */

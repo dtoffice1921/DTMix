@@ -679,15 +679,33 @@ export function containsActualImage(xml: string): boolean {
   );
 }
 
+/** Pictures no taller than a line or two are symbols and formulas within the text. */
+const MAX_SYMBOL_HEIGHT_PT = 30;
+
+function holdsOnlySymbols(xml: string): boolean {
+  const heights = [
+    ...Array.from(xml.matchAll(/<wp:extent\b[^>]*\bcy="(\d+)"/g), (m) => Number(m[1]) / 12700),
+    ...Array.from(xml.matchAll(/[";]\s*height:\s*([\d.]+)pt/g), (m) => Number(m[1])),
+  ];
+  return heights.length > 0 && Math.max(...heights) <= MAX_SYMBOL_HEIGHT_PT;
+}
+
 export function isImageParagraph(xml: string): boolean {
   if (!containsActualImage(xml)) return false;
-  return visibleText(xml).trim().length <= 35;
+  const text = visibleText(xml).trim();
+  if (text !== "" && holdsOnlySymbols(xml)) return false;
+  return text.length <= 35;
 }
+
+/** "Hình 2. Đồ thị…" at any length, but not a sentence such as "Hình 2 mô tả…". */
+const NUMBERED_CAPTION_REGEX = /^(?:hinh(?: ve| anh)?|anh|do thi|bieu do|so do|bang)\s+\d+(?:[.,]\d+)*[a-z]?\s*(?:[.:)\-–—]|$)/;
 
 export function isCaptionParagraph(text: string): boolean {
   const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 40) return false;
+  if (!trimmed || trimmed.length > 200) return false;
   const folded = foldVietnamese(trimmed);
+  if (NUMBERED_CAPTION_REGEX.test(folded)) return true;
+  if (trimmed.length > 40) return false;
   const prefixes = ["hinh ", "hinh.", "hinh:", "do thi ", "do thi.", "so do ", "bang "];
   return prefixes.some((p) => folded.startsWith(p));
 }
@@ -701,7 +719,7 @@ export function splitStemIfContainsImage(xml: string): string[] {
     const runXML = m[0];
     const isPureTextbox =
       runXML.includes("<w:txbxContent") && !runXML.includes("<pic:pic") && !runXML.includes("<a:blip");
-    return !isPureTextbox;
+    return !isPureTextbox && !holdsOnlySymbols(runXML);
   });
   if (!target || target.index === undefined) return [xml];
 
@@ -814,6 +832,7 @@ function inliningPlainFormulas(tableXML: string): string {
 
 export function cleanStemParagraph(xml: string, profile: DocxLayoutProfile): string {
   if (xml.startsWith("<w:tbl")) return inliningPlainFormulas(xml);
+  const isCentered = /<w:jc\s+w:val="center"/.test(xml) || /<w:pStyle\s+w:val="Caption"/.test(xml);
   let cleanXml = xml;
   if (cleanXml.includes("<w:numPr")) cleanXml = cleanXml.replace(NUMPR_BLOCK_REGEX, "");
   if (cleanXml.includes("<w:pStyle")) cleanXml = cleanXml.replace(PSTYLE_TAG_REGEX, "");
@@ -848,7 +867,7 @@ export function cleanStemParagraph(xml: string, profile: DocxLayoutProfile): str
     }
   }
 
-  const jcVal = hasImage || isCaption ? "center" : isRightAlignedNote ? "right" : "both";
+  const jcVal = hasImage || isCaption || isCentered ? "center" : isRightAlignedNote ? "right" : "both";
   if (hasImage) {
     cleanXml = cleanXml.replace(TAB_RUN_STRIP_REGEX, "");
     cleanXml = cleanXml.replace(/<wp:align>left<\/wp:align>/g, "<wp:align>center</wp:align>");
@@ -945,7 +964,7 @@ export function replacingQuestionNumber(
   number: number,
   profile: DocxLayoutProfile
 ): string {
-  let cleanXml = stripLeadingTabsInStem(xml);
+  let cleanXml = stripLeadingTabsInStem(xml).replace(JC_TAG_REGEX, "");
   cleanXml = cleanStemParagraph(cleanXml, profile);
 
   const halfPts = Math.max(24, profile.fontSizePt * 2);

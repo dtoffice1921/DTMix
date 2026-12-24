@@ -48,8 +48,11 @@ const ESSAY_FALLBACK_REGEX = /^(?:[ivx0-9a-d]+\s*[.)]\s*)?(?:phan\s+)?(?:tu\s+lu
 const SHORT_ANS_EXPLICIT_REGEX =
   /^(?:[A-D]\s*[:.]|(?:Đáp\s*án(?:\s*đúng)?|ĐÁP\s*ÁN(?:\s*ĐÚNG)?|DAP\s*AN(?:\s*DUNG)?|Đ\/?A|DA|Key|KEY|KQ|Kết\s*quả|KẾT\s*QUẢ|Trả\s*lời|TRẢ\s*LỜI)\s*[:：.-]?)\s*(.*)$/i;
 const SHORT_ANS_NUMERIC_REGEX = /^-?\d+(?:[,.]\d+)?(?:\s*[a-zA-Z%°/]+)?$/;
+// Not "Chọn câu đúng": \b would see a word end before the accented letter.
 const MC_KEY_REGEX =
-  /^(?:Đáp\s*án(?:\s*đúng)?|ĐÁP\s*ÁN(?:\s*ĐÚNG)?|DAP\s*AN(?:\s*DUNG)?|Đ\/?A|DA|Key|KEY|KQ|Chọn)\s*[:：.\-]?\s*(?:là\s+)?([A-D])\b/i;
+  /^(?:Đáp\s*án(?:\s*đúng)?|ĐÁP\s*ÁN(?:\s*ĐÚNG)?|DAP\s*AN(?:\s*DUNG)?|Đ\/?A|DA|Key|KEY|KQ|Chọn)\s*[:：.\-]?\s*(?:là\s+)?([A-D])(?![\p{L}\p{M}\p{N}])/iu;
+/** "Chọn B." as an answer, in folded text; "Chọn phát biểu đúng" is part of a question. */
+const CHOSEN_ANSWER_REGEX = /^chon\s*[:.]?\s*(?:[a-d]\s*(?:[.,;:)]|$)|-?\d)/;
 const SHORT_ANS_UPPER_PREFIX_REGEX = /^([A-Z])\.\s*(.*)$/;
 const FILENAME_GRADE_REGEX = /(?:K|Lớp\s*)(9|10|11|12)\b/i;
 const ACADEMIC_YEAR_REGEX = /NĂM\s*HỌC\s*[:：]?\s*([0-9]{4}\s*[-–]\s*[0-9]{4})/i;
@@ -804,6 +807,15 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     sourcePartCounts.set(updated.sourcePart, (sourcePartCounts.get(updated.sourcePart) ?? 0) + 1);
   };
 
+  /**
+   * Text above the first part or question, such as "Nội dung: …", starts a draft
+   * because questions may be unnumbered; without any options it was none.
+   */
+  let unnumberedOpening: ImportedQuestionDraft | null = null;
+  let hasSeenPartOrNumber = false;
+  const isStrayHeaderText = (draft: ImportedQuestionDraft) =>
+    draft === unnumberedOpening && draft.options.length === 0 && draft.assertions.length === 0;
+
   const mediaPathsFor = (relIDs: string[]): string[] =>
     relIDs
       .map((id) => relationships[id])
@@ -829,7 +841,8 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       const number = parseInt(qMatch[1], 10);
       if (!Number.isNaN(number)) {
         isPastEnd = false;
-        if (currentDraft) appendDraft(currentDraft);
+        if (currentDraft && !isStrayHeaderText(currentDraft)) appendDraft(currentDraft);
+        hasSeenPartOrNumber = true;
         const orderInPart = sourcePartCounts.get(currentPart) ?? 0;
         const type: QuestionType = currentPartIsEssay
           ? "essay"
@@ -857,10 +870,9 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     const detected = detectPart(text);
     if (detected) {
       isPastEnd = false;
-      if (currentDraft) {
-        appendDraft(currentDraft);
-        currentDraft = null;
-      }
+      if (currentDraft && !isStrayHeaderText(currentDraft)) appendDraft(currentDraft);
+      currentDraft = null;
+      hasSeenPartOrNumber = true;
       currentPart = detected.name;
       currentPartIsEssay = detected.isEssay;
       continue;
@@ -1059,13 +1071,13 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       lowercased.startsWith("dap an dung:") ||
       lowercased.startsWith("dap an dung la:") ||
       lowercased.startsWith("huong dan:") ||
-      lowercased.startsWith("chon ")
+      CHOSEN_ANSWER_REGEX.test(lowercased)
     ) {
       const colonIdx = text.indexOf(":");
       if (currentDraft) {
         if (colonIdx >= 0) {
           currentDraft.answerText = text.slice(colonIdx + 1).trim();
-        } else if (lowercased.startsWith("chon ")) {
+        } else if (CHOSEN_ANSWER_REGEX.test(lowercased)) {
           const ans = text.slice(5).trim();
           currentDraft.answerText = ans.slice(0, 1).toUpperCase();
         }
@@ -1135,6 +1147,9 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
           hasContentEdits: extractedParagraph.wasInlineSplit,
           hasStemEdits: extractedParagraph.wasInlineSplit,
         };
+        if (drafts.length === 0 && !hasSeenPartOrNumber && !extractedParagraph.hasNumPr) {
+          unnumberedOpening = currentDraft;
+        }
         pendingMedia = [];
       }
       continue;
