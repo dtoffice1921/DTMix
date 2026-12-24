@@ -796,8 +796,24 @@ export function stripLeadingTabsInStem(xml: string, alsoStripLeadingSpaces = fal
   return prefix + body;
 }
 
+/**
+ * A number typed as a formula of its own in a centred cell is set as a display
+ * formula, which some word processors surround with empty lines. Written as an
+ * inline formula it looks the same and keeps the row at its height in all of them.
+ */
+function inliningPlainFormulas(tableXML: string): string {
+  if (!tableXML.includes("<m:oMathPara")) return tableXML;
+  return tableXML.replace(/<w:p[ >](?:(?!<\/w:p>)[\s\S])*<\/w:p>/g, (paragraph) => {
+    const isTall = /<m:(?:f|nary|limLow|limUpp|m|eqArr)>/.test(paragraph);
+    if (isTall || !/<w:jc\s+w:val="center"/.test(paragraph)) return paragraph;
+    return paragraph
+      .replace(/<m:oMathParaPr\b[^>]*\/>|<m:oMathParaPr\b[^>]*>[\s\S]*?<\/m:oMathParaPr>/g, "")
+      .replace(/<\/?m:oMathPara(?:\s[^>]*)?>/g, "");
+  });
+}
+
 export function cleanStemParagraph(xml: string, profile: DocxLayoutProfile): string {
-  if (xml.startsWith("<w:tbl")) return xml;
+  if (xml.startsWith("<w:tbl")) return inliningPlainFormulas(xml);
   let cleanXml = xml;
   if (cleanXml.includes("<w:numPr")) cleanXml = cleanXml.replace(NUMPR_BLOCK_REGEX, "");
   if (cleanXml.includes("<w:pStyle")) cleanXml = cleanXml.replace(PSTYLE_TAG_REGEX, "");
@@ -942,7 +958,11 @@ export function replacingQuestionNumber(
 }
 
 function stripChoiceLabel(xml: string, trueFalse: boolean): string {
-  const matches = Array.from(xml.matchAll(T_TAG_CAPTURE_REGEX));
+  // The label ends before any formula or picture; the space after one is kept.
+  const visualStart = xml.search(/<m:oMath|<w:drawing|<w:object|<w:pict/);
+  const matches = Array.from(xml.matchAll(T_TAG_CAPTURE_REGEX)).filter(
+    (m) => visualStart === -1 || (m.index ?? 0) < visualStart
+  );
   if (matches.length === 0) return xml;
 
   let fullText = "";

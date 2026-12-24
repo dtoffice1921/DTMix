@@ -76,6 +76,8 @@ export interface DocxLayoutProfile {
   footerTwips: number;
   overrideMargins: boolean;
   forceUniformFontSize: boolean;
+  /** Leaves out the empty paragraphs inside questions. */
+  dropsBlankParagraphs?: boolean;
 }
 
 export interface DocxExportLayoutSummary {

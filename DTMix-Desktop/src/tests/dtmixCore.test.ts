@@ -609,7 +609,10 @@ async function exportedLines(bodyXML: string, options: { withTemplate?: boolean 
     const body = xml.slice(xml.indexOf("<w:body>") + 8, xml.lastIndexOf("<w:sectPr"));
     codes.push(topLevelXMLBlocks(body).map((b) => visibleText(b).trim()).filter(Boolean));
   }
-  return { drafts, codes, summary };
+  const combined = await JSZip.loadAsync(
+    await pkg.file("Đề gộp tất cả các mã đề.docx")!.async("uint8array")
+  );
+  return { drafts, codes, summary, combined };
 }
 
 /** Enough of an exam header for the export to keep it instead of adding its own. */
@@ -852,6 +855,90 @@ test("updateService compares SemVer, selects platform assets and checks updates"
       "DTMix-2.1.0-universal-mac.zip"
     );
   }
+});
+
+test("countExamPages allows for tall formulas, the footer and the size of the text itself", () => {
+  const section = (footer: number, bottom = 964) =>
+    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="964" w:right="1020" w:bottom="${bottom}" w:left="1020" w:footer="${footer}" w:gutter="0"/></w:sectPr>`;
+  const count = (xml: string, sectPr = section(510), styles = "") =>
+    countExamPages(xml, sectPr, STANDARD_13PT, styles);
+  const line = (content: string) => `<w:p>${content}</w:p>`;
+  const text = (value: string) => `<w:r><w:rPr><w:sz w:val="26"/></w:rPr><w:t>${value}</w:t></w:r>`;
+  const m = (value: string) => `<m:r><m:t>${value}</m:t></m:r>`;
+  // A page holds 49 lines of text, fewer with a fraction or a vector in each.
+  const fraction = `<m:oMath><m:f><m:num>${m("F")}</m:num><m:den>${m("m")}</m:den></m:f></m:oMath>`;
+  const vector = `<m:oMath><m:acc><m:accPr><m:chr m:val="\u20d7"/></m:accPr><m:e>${m("F")}</m:e></m:acc></m:oMath>`;
+  assert.equal(count(line(text("Lực F")).repeat(49)), 1);
+  assert.equal(count(line(text("Lực ") + fraction).repeat(45)), 2);
+  assert.equal(count(line(text("Lực ") + vector).repeat(49)), 2);
+  // The paragraph mark's size does not count when the text has the size of the styles.
+  const styles =
+    '<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="26"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>';
+  const smallMark = "<w:p><w:pPr><w:rPr><w:sz w:val=\"20\"/></w:rPr></w:pPr><w:r><w:t>Một dòng</w:t></w:r></w:p>";
+  assert.equal(count(smallMark.repeat(49), section(510), styles), 1);
+  assert.equal(count(smallMark.repeat(50), section(510), styles), 2);
+  // A footer too high for the bottom margin takes room from the text.
+  assert.equal(count(line(text("Một dòng")).repeat(49), section(964)), 2);
+  // Headroom tells a page that is just full from one with space to spare.
+  const withHeadroom = (lines: number) =>
+    countExamPages(line(text("Một dòng")).repeat(lines), section(510), STANDARD_13PT, "", 0.03);
+  assert.equal(withHeadroom(47), 1);
+  assert.equal(withHeadroom(49), 2);
+});
+
+test("Options set in a table are exported on tabs, in 1, 2 or 4 lines by their length", async () => {
+  const cell = (content: string) => `<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr>${p(content)}</w:tc>`;
+  const table = (rows: string[][]) =>
+    `<w:tbl><w:tblPr/><w:tblGrid/>${rows.map((row) => `<w:tr>${row.map((c) => cell(c)).join("")}</w:tr>`).join("")}</w:tbl>`;
+  const options = (texts: string[]) =>
+    texts.map((text, i) => r(`${"ABCD"[i]}. ${text}`, { underline: i === 0 }));
+  const short = options(["1 N", "2 N", "3 N", "4 N"]);
+  const medium = options(["chuyển động thẳng đều", "chuyển động nhanh dần đều", "chuyển động chậm dần đều", "đứng yên"]);
+  const long = options([1, 2, 3, 4].map((n) => `phương án ${n} rất dài ${"về lực tác dụng ".repeat(4)}`));
+  const data = table([[r("Lực"), r("Gia tốc")], [r("5"), r("7")]]);
+  const { drafts, codes, combined } = await exportedLines(
+    [
+      p(r("PHẦN I. Trắc nghiệm")),
+      p(r("Câu 1: Câu ngắn?")), data, table([short]),
+      p(r("Câu 2: Câu vừa?")), table([medium.slice(0, 2), medium.slice(2)]),
+      p(r("Câu 3: Câu dài?")), table([long]),
+    ].join("")
+  );
+  assert.equal(drafts.length, 3);
+  // Only the table that belongs to the question itself is left in each code.
+  const xml = await combined.file("word/document.xml")!.async("string");
+  const tables = (xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []).map((t) => visibleText(t));
+  const examTables = tables.filter((t) => !/Họ và tên|NĂM HỌC/.test(t));
+  assert.equal(examTables.length, codes.length, JSON.stringify(examTables));
+  assert.ok(examTables.every((t) => t.includes("Gia tốc")));
+  const labels = (line: string) => (line.match(/[ABCD]\. /g) ?? []).map((l) => l[0]).join("");
+  for (const lines of codes) {
+    const after = (stem: string) => {
+      const start = lines.findIndex((l) => l.includes(stem)) + 1;
+      const rows: string[] = [];
+      for (const line of lines.slice(start)) {
+        if (line.startsWith("Câu ")) break;
+        if (labels(line)) rows.push(labels(line));
+      }
+      return rows;
+    };
+    assert.deepEqual(after("Câu ngắn?"), ["ABCD"]);
+    assert.deepEqual(after("Câu vừa?"), ["AB", "CD"]);
+    assert.deepEqual(after("Câu dài?"), ["A", "B", "C", "D"]);
+  }
+});
+
+test("Empty headers and footers of the combined file are too low to push the text down", async () => {
+  const { combined } = await exportedLines([p(r("PHẦN I. Trắc nghiệm")), ...threeChoiceQuestions].join(""));
+  const names = Object.keys(combined.files).filter((n) => /^word\/(?:header|footer)[^/]*\.xml$/.test(n));
+  let empty = 0;
+  for (const name of names) {
+    const xml = await combined.file(name)!.async("string");
+    if (visibleText(xml).trim() || xml.includes("instrText")) continue;
+    empty += 1;
+    assert.match(xml, /w:line="20" w:lineRule="exact"/, name);
+  }
+  assert.ok(empty > 0);
 });
 
 test("Export auto-arranges 4 separate-paragraph options into 1 row (fixed tabs), 2 rows, or 4 rows", async () => {

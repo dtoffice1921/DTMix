@@ -2,20 +2,20 @@ import { posixBasename, posixNormalize, randomUUID } from "./platform";
 import JSZip from "jszip";
 import {
   A4_FOUR_PAGE_CANDIDATES,
-  COMPACT_12PT,
   PRESERVE_TEMPLATE_PROFILE,
-  STANDARD_13PT,
   adjustedSectionProperties,
   blankPageSection,
   defaultA4SectionXML,
+  columnTextWidth,
   estimateA4PageCount,
-  optionColumnLimits,
+  snugProfile,
   rightTextMargin,
   sectionBreak,
   sectionEndParagraph,
   stringAttribute,
 } from "./layoutProfiles";
-import { countExamPages } from "./pageCounter";
+import { countExamPages, defaultTextSize } from "./pageCounter";
+import { inlineWidth } from "./textMetrics";
 import {
   DocxExportLayoutSummary,
   DocxLayoutProfile,
@@ -49,7 +49,6 @@ import {
   detectPart,
   detectedQuestionNumber,
   escapeXml,
-  insertingLeadingRun,
   isOptionOrAssertionText,
   isPartInstruction,
   normalizeTypography,
@@ -113,6 +112,10 @@ const TR_BLOCK_REGEX = /<w:tr\b[\s\S]*?<\/w:tr>/g;
 const TC_BLOCK_REGEX = /<w:tc\b[\s\S]*?<\/w:tc>/g;
 const T_TAG_FULL_REGEX = /<w:t\b[^>]*>[\s\S]*?<\/w:t>/g;
 const DOTS_SHORT_REGEX = /\.{3,}/g;
+/** Leaves a header or footer empty, and too low to push the text of the page aside. */
+const EMPTY_LINE_XML = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>';
+/** Word processors differ by about this much in how tall they set the same page. */
+const PAGE_HEADROOM = 0.03;
 /** Stands in "(Đề thi có N trang)" until the exam is laid out and its pages are counted. */
 const PENDING_PAGE_COUNT = 4;
 const UPDATE_FIELDS_TAG_REGEX = /<w:updateFields\b[^>]*\/>/g;
@@ -129,7 +132,6 @@ const SPLIT_CHOICE_TF_REGEX = /^\s*([a-d])[\).]/i;
 const ANSWER_KEY_PREFIX_REGEX =
   /^(?:[A-D]\s*[:.]|(?:Đáp\s*án(?:\s*đúng)?|ĐÁP\s*ÁN(?:\s*ĐÚNG)?|DAP\s*AN(?:\s*DUNG)?|Đ\/?A|DA|Key|KEY|KQ|Kết\s*quả|KẾT\s*QUẢ|Trả\s*lời|TRẢ\s*LỜI)\s*[:：.-]?)/i;
 const ANSWER_KEY_NUMBER_REGEX = /^-?\d+(?:[,.]\d+)?(?:\s*[a-zA-Z%°/]+)?$/;
-const STYLE_WIDTH_PT_REGEX = /width:([0-9.]+)pt/g;
 
 function isPureBlankParagraph(block: string): boolean {
   if (!block.startsWith("<w:p") || block.startsWith("<w:pPr")) return false;
@@ -584,25 +586,24 @@ function appendingEndMarker(xml: string, fontHalfPoints = 24): string {
   return xml + marker;
 }
 
-function weightedTextLength(text: string): number {
-  let textLen = 0;
-  for (const ch of text.trim()) {
-    if (" .,;:'\"!|()[]/\\".includes(ch)) {
-      textLen += 0.55;
-    } else if (ch !== ch.toLowerCase() && ch === ch.toUpperCase()) {
-      textLen += 1.25;
-    } else {
-      textLen += 1.0;
-    }
-  }
-  return textLen;
+/** The room answer options have, and the size of the text that does not set its own. */
+interface OptionArea {
+  widthTwips: number;
+  textSizePt: number;
 }
 
+const OPTION_INDENT_TWIPS = 360;
+/** Least room between an option and the next one on its line, in points. */
+const OPTION_GAP_PT = 8;
+
+/**
+ * Sets the options on one, two or four lines, whichever is the fewest their
+ * widths allow, aligned with tab stops.
+ */
 function layoutOptionRunsIntoRows(
   optionRuns: string[],
-  optionLengths: number[],
   profile: DocxLayoutProfile,
-  printableWidth: number
+  area: OptionArea
 ): string[] {
   const halfPts = Math.max(24, profile.fontSizePt * 2);
   const lineSpacing = Math.max(240, profile.lineSpacing240);
@@ -610,40 +611,40 @@ function layoutOptionRunsIntoRows(
     '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/>';
   const rPrDefault = `<w:rPr>${font}<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr>`;
   const tabRun = `<w:r>${rPrDefault}<w:tab/></w:r>`;
-  const limits = optionColumnLimits(printableWidth, profile.fontSizePt);
 
-  const pPr1Line = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 2 * limits.quarterStep}"/><w:tab w:val="left" w:pos="${360 + 3 * limits.quarterStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
-  const pPr2Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/><w:tab w:val="left" w:pos="${360 + limits.halfStep}"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
-  const pPr4Lines = `<w:pPr><w:tabs><w:tab w:val="left" w:pos="360"/></w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
+  const uniformSize = profile.forceUniformFontSize ? halfPts / 2 : undefined;
+  const widths = optionRuns.map((runs) => inlineWidth(runs, area.textSizePt, uniformSize));
+  const stopsFor = (perRow: number): number[] => {
+    const step = Math.floor((area.widthTwips - OPTION_INDENT_TWIPS) / perRow);
+    return Array.from({ length: perRow }, (_, column) => OPTION_INDENT_TWIPS + column * step);
+  };
+  const fits = (perRow: number): boolean => {
+    const stops = stopsFor(perRow);
+    return widths.every((width, index) => {
+      const column = index % perRow;
+      const isLast = column === perRow - 1;
+      const room = ((isLast ? area.widthTwips : stops[column + 1]) - stops[column]) / 20;
+      return width + (isLast ? 0 : OPTION_GAP_PT) <= room;
+    });
+  };
+  const perRow = optionRuns.length > 2 && fits(4) ? 4 : fits(2) ? 2 : 1;
 
-  const maxLen = optionLengths.reduce((m, v) => Math.max(m, v), 0);
-  const totalLen = optionLengths.reduce((a, b) => a + b, 0);
-
-  if (optionRuns.length === 4) {
-    if (maxLen <= limits.maxChars1Col && totalLen <= limits.maxChars1Col * 4 - 4) {
-      return [
-        `<w:p>${pPr1Line}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
-      ];
-    }
-    if (maxLen <= limits.maxChars2Col) {
-      return [
-        `<w:p>${pPr2Lines}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}</w:p>`,
-        `<w:p>${pPr2Lines}${tabRun}${optionRuns[2]}${tabRun}${optionRuns[3]}</w:p>`,
-      ];
-    }
-    return optionRuns.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
+  const tabs = stopsFor(perRow)
+    .map((position) => `<w:tab w:val="left" w:pos="${position}"/>`)
+    .join("");
+  const pPr = `<w:pPr><w:tabs>${tabs}</w:tabs><w:spacing w:before="${profile.optionBeforeTwips}" w:after="${profile.optionAfterTwips}" w:line="${lineSpacing}" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="left"/>${rPrDefault}</w:pPr>`;
+  const rows: string[] = [];
+  for (let start = 0; start < optionRuns.length; start += perRow) {
+    const row = optionRuns.slice(start, start + perRow).map((runs) => tabRun + runs);
+    rows.push(`<w:p>${pPr}${row.join("")}</w:p>`);
   }
-
-  if (optionRuns.length === 2 && maxLen <= limits.maxChars2Col) {
-    return [`<w:p>${pPr2Lines}${tabRun}${optionRuns[0]}${tabRun}${optionRuns[1]}</w:p>`];
-  }
-  return optionRuns.map((opt) => `<w:p>${pPr4Lines}${tabRun}${opt}</w:p>`);
+  return rows;
 }
 
 function renderPlainOptionsBlocks(
   mixed: MixedQuestion,
   profile: DocxLayoutProfile,
-  printableWidth: number
+  area: OptionArea
 ): string[] {
   if (mixed.type !== "multipleChoice" && mixed.type !== "trueFalse") return [];
   const halfPts = Math.max(24, profile.fontSizePt * 2);
@@ -661,20 +662,13 @@ function renderPlainOptionsBlocks(
     return `<w:r>${rPrBold}<w:t xml:space="preserve">${lbl}${suffix} </w:t></w:r><w:r>${rPrNormal}<w:t xml:space="preserve">${escapeXml(content)}</w:t></w:r>`;
   });
 
-  const optionLengths = items.map((item, idx) => {
-    const lbl = labelAt(idx, isTrueFalse);
-    const suffix = isTrueFalse ? ")" : ".";
-    const content = item.trim().replace(/^[A-Za-z]\s*[.):]\s*/, "");
-    return weightedTextLength(`${lbl}${suffix} ${content}`);
-  });
-
-  return layoutOptionRunsIntoRows(optionRuns, optionLengths, profile, printableWidth);
+  return layoutOptionRunsIntoRows(optionRuns, profile, area);
 }
 
 function renderPlainMixedQuestion(
   mixed: MixedQuestion,
   profile: DocxLayoutProfile,
-  printableWidth = 9866
+  area: OptionArea
 ): string[] {
   const halfPts = Math.max(24, profile.fontSizePt * 2);
   const lineSpacing = Math.max(240, profile.lineSpacing240);
@@ -697,7 +691,7 @@ function renderPlainMixedQuestion(
       );
     }
   }
-  blocks.push(...renderPlainOptionsBlocks(mixed, profile, printableWidth));
+  blocks.push(...renderPlainOptionsBlocks(mixed, profile, area));
   return blocks;
 }
 
@@ -705,10 +699,10 @@ function renderEditedOptionsWithSourceStem(
   source: TemplateQuestion,
   mixed: MixedQuestion,
   profile: DocxLayoutProfile,
-  printableWidth: number
+  area: OptionArea
 ): string[] {
   const blocks = source.blocks;
-  if (blocks.length === 0) return renderPlainMixedQuestion(mixed, profile, printableWidth);
+  if (blocks.length === 0) return renderPlainMixedQuestion(mixed, profile, area);
   const isTrueFalse = mixed.type === "trueFalse";
   let firstOptionIndex = blocks.length;
   for (let i = 1; i < blocks.length; i++) {
@@ -730,7 +724,7 @@ function renderEditedOptionsWithSourceStem(
   for (let i = 1; i < stemBlocks.length; i++) {
     stemBlocks[i] = cleanStemParagraph(stemBlocks[i], profile);
   }
-  return [...stemBlocks, ...renderPlainOptionsBlocks(mixed, profile, printableWidth)];
+  return [...stemBlocks, ...renderPlainOptionsBlocks(mixed, profile, area)];
 }
 
 function splitRunAtLabels(runXML: string, trueFalse: boolean): string[] {
@@ -956,18 +950,90 @@ function reorderedOptionTable(
   return result;
 }
 
+function hasVisual(xml: string): boolean {
+  return /<w:drawing\b|<m:oMath\b|<w:pict\b|<w:object\b/.test(xml);
+}
+
+function startingLabel(xml: string, trueFalse: boolean): string | null {
+  const label = visibleText(xml).match(trueFalse ? OPT_START_TF_REGEX : OPT_START_MC_REGEX)?.[1];
+  return label ? (trueFalse ? label.toLowerCase() : label.toUpperCase()) : null;
+}
+
+/** Adds what `extra` holds to the end of `paragraph`, on a new line if it is more text. */
+function joiningParagraphs(paragraph: string, extra: string): string {
+  const end = paragraph.lastIndexOf("</w:p>");
+  const extraEnd = extra.lastIndexOf("</w:p>");
+  if (end === -1 || extraEnd === -1) return paragraph;
+  const runs = extra
+    .slice(extra.indexOf(">") + 1, extraEnd)
+    .replace(PPR_BLOCK_REGEX, "")
+    .replace(/<w:pPr\b[^>]*\/>/, "");
+  const label = visibleText(paragraph).trim();
+  const isLabelOnly = label.length <= 2 && !hasVisual(paragraph);
+  const lineBreak = isLabelOnly || visibleText(extra).trim() === "" ? "" : "<w:r><w:br/></w:r>";
+  return paragraph.slice(0, end) + lineBreak + runs + paragraph.slice(end);
+}
+
+/**
+ * Takes the options out of a table, one paragraph each. Null when they cannot
+ * be told apart, or when a cell holds something that only stays in place there.
+ */
+function optionParagraphsFromTable(tableXML: string, trueFalse: boolean): string[] | null {
+  if (tableXML.indexOf("<w:tbl>", 1) !== -1 || tableXML.indexOf("<w:tbl ", 1) !== -1) return null;
+  if (tableXML.includes("<wp:anchor") || /position\s*:\s*absolute/i.test(tableXML)) return null;
+
+  const options: string[] = [];
+  const unlabelled: string[] = [];
+  for (const cell of tableXML.match(TC_BLOCK_REGEX) ?? []) {
+    let isInOption = false;
+    let loose = "";
+    for (const paragraph of extractParagraphsFromTable(cell)) {
+      if (visibleText(paragraph).trim() === "" && !hasVisual(paragraph)) continue;
+      if (startingLabel(paragraph, trueFalse) !== null) {
+        options.push(paragraph);
+        isInOption = true;
+      } else if (isInOption) {
+        options.push(joiningParagraphs(options.pop() ?? "", paragraph));
+      } else {
+        loose = loose === "" ? paragraph : joiningParagraphs(loose, paragraph);
+      }
+    }
+    if (loose !== "") unlabelled.push(loose);
+  }
+  if (options.length === 0) return null;
+  if (unlabelled.length === 0) return options;
+
+  // Labels in cells of their own: the content is beside, above or below them.
+  const isLabelOnly = (xml: string) => visibleText(xml).trim().length <= 2 && !hasVisual(xml);
+  if (unlabelled.length !== options.length || !options.every(isLabelOnly)) return null;
+  return options.map((option, index) => joiningParagraphs(option, unlabelled[index]));
+}
+
+/** Splits paragraphs into options; `rest` is the pictures that stand after or between them. */
 function extractOptionData(
   optionBlocks: string[],
-  trueFalse: boolean
-): { segments: OptionSegment[] } {
+  trueFalse: boolean,
+  expectedCount: number
+): { segments: OptionSegment[]; rest: string[] } {
   const startRegex = trueFalse ? OPT_START_TF_REGEX : OPT_START_MC_REGEX;
   const singleRegex = trueFalse ? OPT_SINGLE_TF_REGEX : OPT_SINGLE_MC_REGEX;
   const punctRegex = trueFalse ? /^\s*[:\)\.]/ : /^\s*[:.]/;
   const allSegments: OptionSegment[] = [];
+  const rest: string[] = [];
+
+  // With each option in a paragraph of its own, a later "A." or "B." is part of
+  // its text, as in "xe A nặng hơn xe B."
+  const order = trueFalse ? "abcd" : "ABCD";
+  const paragraphLabels = optionBlocks.map((b) => startingLabel(b, trueFalse) ?? "").join("");
+  const isOnePerParagraph = paragraphLabels === order.slice(0, expectedCount);
 
   for (const originalBlock of optionBlocks) {
+    if (visibleText(originalBlock).trim() === "") {
+      if (hasVisual(originalBlock)) rest.push(originalBlock);
+      continue;
+    }
     if (originalBlock.startsWith("<w:tbl")) continue;
-    const block = splitCombinedParagraphRuns(originalBlock, trueFalse);
+    const block = isOnePerParagraph ? originalBlock : splitCombinedParagraphRuns(originalBlock, trueFalse);
     const paragraphEnd = block.lastIndexOf("</w:p>");
     if (paragraphEnd === -1) continue;
 
@@ -986,6 +1052,7 @@ function extractOptionData(
     const optStarts: number[] = [];
     const optLabels: string[] = [];
     for (let i = 0; i < runsWithText.length; i++) {
+      if (isOnePerParagraph && optStarts.length > 0) break;
       const item = runsWithText[i];
       const t = item.text;
       const m = t.match(startRegex);
@@ -1008,7 +1075,7 @@ function extractOptionData(
       allSegments.push({ label: optLabels[i], pPr, runs: cleaned });
     }
   }
-  return { segments: allSegments };
+  return { segments: allSegments, rest };
 }
 
 function normalizeOptionSpacingInContainer(xml: string, profile: DocxLayoutProfile): string {
@@ -1072,7 +1139,7 @@ function renderQuestion(
   question: TemplateQuestion,
   mixed: MixedQuestion,
   profile: DocxLayoutProfile,
-  printableWidth: number
+  area: OptionArea
 ): string[] {
   const blocks = question.blocks;
   if (blocks.length === 0) return [];
@@ -1139,25 +1206,26 @@ function renderQuestion(
   }
 
   const halfPts = Math.max(24, profile.fontSizePt * 2);
-  if (
-    rawOptionBlocks.length === 1 &&
-    rawOptionBlocks[0].startsWith("<w:tbl") &&
-    sourceIndices.length === desiredOptions.length
-  ) {
-    const updatedTable = reorderedOptionTable(rawOptionBlocks[0], sourceIndices, isTrueFalse, halfPts);
-    if (updatedTable !== null) {
-      return [...stemBlocks, normalizeOptionSpacingInContainer(updatedTable, profile)];
+  const isTable = (xml: string) => xml.startsWith("<w:tbl");
+  const optionBlocks: string[] = [];
+  for (const raw of rawOptionBlocks) {
+    const block = stripAnswerFormatting(raw);
+    if (!isTable(block) || (visibleText(block).trim() === "" && hasVisual(block))) {
+      optionBlocks.push(block);
+      continue;
     }
+    const paragraphs = optionParagraphsFromTable(block, isTrueFalse);
+    if (paragraphs === null && rawOptionBlocks.length === 1 && sourceIndices.length === desiredOptions.length) {
+      const updatedTable = reorderedOptionTable(raw, sourceIndices, isTrueFalse, halfPts);
+      if (updatedTable !== null) {
+        return [...stemBlocks, normalizeOptionSpacingInContainer(updatedTable, profile)];
+      }
+    }
+    optionBlocks.push(...(paragraphs ?? extractParagraphsFromTable(block)));
   }
-
-  const optionBlocks = rawOptionBlocks.flatMap((blk) => {
-    const cleaned = stripAnswerFormatting(blk);
-    return cleaned.startsWith("<w:tbl") ? extractParagraphsFromTable(cleaned) : [cleaned];
-  });
   if (optionBlocks.length === 0) return [...stemBlocks, ...rawOptionBlocks];
 
-  const { segments } = extractOptionData(optionBlocks, isTrueFalse);
-  const lineSpacing = Math.max(240, profile.lineSpacing240);
+  const { segments, rest } = extractOptionData(optionBlocks, isTrueFalse, desiredOptions.length);
   if (
     segments.length === desiredOptions.length &&
     sourceIndices.length === desiredOptions.length &&
@@ -1175,32 +1243,9 @@ function renderQuestion(
       relabelledOptions.push(replacingChoiceLabel(seg.runs, lbl, isTrueFalse, halfPts));
     });
 
-    const effectiveLength = (runs: string): number => {
-      const textLen = weightedTextLength(visibleText(runs));
-      let mathLen = 0;
-      const widthMatches = Array.from(runs.matchAll(STYLE_WIDTH_PT_REGEX));
-      if (widthMatches.length > 0) {
-        for (const wm of widthMatches) {
-          const pt = parseFloat(wm[1]);
-          if (!Number.isNaN(pt)) mathLen += Math.max(1.5, pt / 6.0);
-        }
-      } else {
-        const oleCount = Math.max(0, runs.split("<w:object").length - 1);
-        const omathCount = Math.max(0, runs.split("<m:oMath").length - 1);
-        // Word <m:oMath> text is already counted inside visibleText(runs); add small padding for spacing/operators.
-        mathLen = oleCount * 5.5 + omathCount * 1.5;
-      }
-      return textLen + mathLen;
-    };
-
-    const optionLengths = relabelledOptions.map(effectiveLength);
-    const reorderedParagraphs = layoutOptionRunsIntoRows(
-      relabelledOptions,
-      optionLengths,
-      profile,
-      printableWidth
-    );
-    return [...stemBlocks, ...reorderedParagraphs];
+    const rows = layoutOptionRunsIntoRows(relabelledOptions, profile, area);
+    const pictures = rest.map((block) => (isTable(block) ? block : cleanStemParagraph(block, profile)));
+    return [...stemBlocks, ...rows, ...pictures];
   }
 
   const choiceBlocks: Array<{ index: number; label: string; content: string }> = [];
@@ -1298,13 +1343,15 @@ export function renderTemplateBody(
   code: number,
   profile: DocxLayoutProfile = PRESERVE_TEMPLATE_PROFILE,
   sectionXML: string | null = null,
-  preparsedTemplate: TemplateBody | null = null
+  preparsedTemplate: TemplateBody | null = null,
+  sourceTextSizePt: number | null = null
 ): string {
   const halfPts = Math.max(24, profile.fontSizePt * 2);
   const stripManualBreaks = info.pageFitMode === "fit4A4Pages" || profile.forceUniformFontSize;
-  const printableWidth = sectionXML
-    ? rightTextMargin(sectionXML)
-    : 11906 - profile.marginLeftTwips - profile.marginRightTwips;
+  const area: OptionArea = {
+    widthTwips: columnTextWidth(sectionXML ?? defaultA4SectionXML(profile)),
+    textSizePt: sourceTextSizePt ?? profile.fontSizePt,
+  };
 
   const finalize = (rawXml: string) =>
     appendingEndMarker(
@@ -1404,18 +1451,19 @@ export function renderTemplateBody(
       if (mixedQuestion.hasContentEdits) {
         if (!mixedQuestion.hasStemEdits && source) {
           chunks.push(
-            ...renderEditedOptionsWithSourceStem(source, mixedQuestion, profile, printableWidth)
+            ...renderEditedOptionsWithSourceStem(source, mixedQuestion, profile, area)
           );
         } else {
-          chunks.push(...renderPlainMixedQuestion(mixedQuestion, profile, printableWidth));
+          chunks.push(...renderPlainMixedQuestion(mixedQuestion, profile, area));
         }
         continue;
       }
 
       if (source) {
-        chunks.push(...renderQuestion(source, mixedQuestion, profile, printableWidth));
+        const blocks = renderQuestion(source, mixedQuestion, profile, area);
+        chunks.push(...(profile.dropsBlankParagraphs ? blocks.filter((b) => !isPureBlankParagraph(b)) : blocks));
       } else {
-        chunks.push(...renderPlainMixedQuestion(mixedQuestion, profile, printableWidth));
+        chunks.push(...renderPlainMixedQuestion(mixedQuestion, profile, area));
       }
     }
   });
@@ -1467,7 +1515,7 @@ function generatedFooter(
   fontHalfPoints = 24
 ): string {
   const halfPts = Math.max(24, fontHalfPoints);
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="${rightTabPosition}"/></w:tabs><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>Mã đề ${code}</w:t><w:tab/></w:r><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t xml:space="preserve">Trang </w:t></w:r><w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>/</w:t></w:r><w:fldSimple w:instr="SECTIONPAGES"><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>${pageCount}</w:t></w:r></w:fldSimple></w:p></w:ftr>`;
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="${rightTabPosition}"/></w:tabs><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>Mã đề ${code}</w:t><w:tab/></w:r><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t xml:space="preserve">Trang </w:t></w:r><w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>/</w:t></w:r><w:fldSimple w:instr="SECTIONPAGES"><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/></w:rPr><w:t>${pageCount}</w:t></w:r></w:fldSimple></w:p></w:ftr>`;
 }
 
 function movingRightTab(footer: string, position: number): string {
@@ -1562,6 +1610,37 @@ function ensureBodyExamPageCount(xml: string, pageCount = 4, fontHalfPoints = 24
   return xml;
 }
 
+interface PageFit {
+  /** Some code takes more than the four pages asked for. */
+  isTooLong: boolean;
+  /**
+   * Codes that fill their last page so well that another word processor would
+   * start a new one, and show a different count than the one printed.
+   */
+  closeCalls: number;
+}
+
+function measureFit(
+  exams: string[],
+  sectionXML: string,
+  profile: DocxLayoutProfile,
+  stylesXML: string,
+  fitMode: ExamExportInfo["pageFitMode"]
+): PageFit {
+  const fit: PageFit = { isTooLong: false, closeCalls: 0 };
+  for (const exam of exams) {
+    const pages = countExamPages(exam, sectionXML, profile, stylesXML);
+    if (fitMode === "fit4A4Pages" && pages > 4) fit.isTooLong = true;
+    if (countExamPages(exam, sectionXML, profile, stylesXML, PAGE_HEADROOM) !== pages) fit.closeCalls += 1;
+  }
+  return fit;
+}
+
+function isBetterFit(fit: PageFit, other: PageFit): boolean {
+  if (fit.isTooLong !== other.isTooLong) return !fit.isTooLong;
+  return fit.closeCalls < other.closeCalls;
+}
+
 function selectUniformTemplateProfile(opts: {
   body: string;
   parsedTemplate: TemplateBody;
@@ -1569,31 +1648,25 @@ function selectUniformTemplateProfile(opts: {
   codes: number[];
   info: ExamExportInfo;
   originalSection: string;
+  stylesXML: string;
 }): {
   profile: DocxLayoutProfile;
   renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>;
 } {
-  const { body, parsedTemplate, variants, codes, info, originalSection } = opts;
+  const { body, parsedTemplate, variants, codes, info, originalSection, stylesXML } = opts;
+  const sourceTextSizePt = defaultTextSize(stylesXML);
   const candidates =
     info.pageFitMode === "preserveTemplate" ? [PRESERVE_TEMPLATE_PROFILE] : A4_FOUR_PAGE_CANDIDATES;
 
-  let fallbackRendered: {
-    profile: DocxLayoutProfile;
-    renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>;
-  } | null = null;
-
-  for (let candidateIdx = 0; candidateIdx < candidates.length; candidateIdx++) {
-    const candidate = candidates[candidateIdx];
-    const isLastCandidate = candidateIdx === candidates.length - 1;
-    const sectionForCandidate = adjustedSectionProperties(originalSection, {
+  const render = (candidate: DocxLayoutProfile, canStop: (pages: number) => boolean) => {
+    const section = adjustedSectionProperties(originalSection, {
       footerID: "rId0",
       headerID: null,
       startsAtOne: true,
       profile: candidate,
       fitMode: info.pageFitMode,
     });
-    const rendered: Array<{ code: number; body: string; estimatedPages: number }> = [];
-    let allFit = true;
+    const renderedBodies: Array<{ code: number; body: string; estimatedPages: number }> = [];
     for (const code of codes) {
       const variant = variants.find((v) => v.code === code) ?? null;
       const renderedBody = renderTemplateBody(
@@ -1602,20 +1675,36 @@ function selectUniformTemplateProfile(opts: {
         info,
         code,
         candidate,
-        sectionForCandidate,
-        parsedTemplate
+        section,
+        parsedTemplate,
+        sourceTextSizePt
       );
-      const est = estimateA4PageCount(renderedBody, sectionForCandidate, candidate);
-      if (est > 4) {
-        allFit = false;
-        if (!isLastCandidate) break;
-      }
-      rendered.push({ code, body: renderedBody, estimatedPages: est });
+      const estimatedPages = estimateA4PageCount(renderedBody, section, candidate);
+      renderedBodies.push({ code, body: renderedBody, estimatedPages });
+      if (canStop(estimatedPages)) break;
     }
-    if (allFit) return { profile: candidate, renderedBodies: rendered };
-    if (isLastCandidate) fallbackRendered = { profile: candidate, renderedBodies: rendered };
+    return { profile: candidate, section, renderedBodies };
+  };
+
+  const measure = ({ profile, section, renderedBodies }: ReturnType<typeof render>) =>
+    measureFit(renderedBodies.map((r) => r.body), section, profile, stylesXML, info.pageFitMode);
+
+  // The smallest layout is the last resort, whether or not it fits.
+  const smallest = candidates[candidates.length - 1];
+  let chosen: ReturnType<typeof render> | null = null;
+  for (const candidate of candidates.slice(0, -1)) {
+    const rendered = render(candidate, (pages) => pages > 4);
+    if (rendered.renderedBodies.every((r) => r.estimatedPages <= 4)) {
+      chosen = rendered;
+      break;
+    }
   }
-  return fallbackRendered ?? { profile: COMPACT_12PT, renderedBodies: [] };
+  chosen ??= render(smallest, () => false);
+
+  const measured = measure(chosen);
+  if (!measured.isTooLong && measured.closeCalls === 0) return chosen;
+  const snug = render(snugProfile(chosen.profile), () => false);
+  return isBetterFit(measure(snug), measured) ? snug : chosen;
 }
 
 interface RenderedExam {
@@ -1690,6 +1779,7 @@ async function prepareTemplateExportContext(
   const hasOriginalDefaultHeader = /<w:headerReference\b[^>]*w:type="default"/.test(originalSection);
   const hasOriginalTitlePg = originalSection.includes("<w:titlePg");
 
+  const stylesXML = (await sourceZip.file("word/styles.xml")?.async("string")) ?? "";
   const parsedTemplate = parseTemplateBody(body);
   const selected = selectUniformTemplateProfile({
     body,
@@ -1698,6 +1788,7 @@ async function prepareTemplateExportContext(
     codes,
     info,
     originalSection,
+    stylesXML,
   });
 
   const metricsSection = adjustedSectionProperties(originalSection, {
@@ -1707,7 +1798,6 @@ async function prepareTemplateExportContext(
     profile: selected.profile,
     fitMode: info.pageFitMode,
   });
-  const stylesXML = (await sourceZip.file("word/styles.xml")?.async("string")) ?? "";
   const fontHalfPoints = selected.profile.fontSizePt * 2;
   const renderedBodies = selected.renderedBodies.map((item): RenderedExam => {
     const body = ensureBodyExamPageCount(sanitizeDocumentBody(item.body), PENDING_PAGE_COUNT, fontHalfPoints);
@@ -1822,7 +1912,7 @@ async function buildTemplateDocxBuffer(
       additionalRelationships += `<Relationship Id="${headerRelID}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="${headerFileName}"/>`;
       outZip.file(
         `word/${headerFileName}`,
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>'
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${EMPTY_LINE_XML}</w:hdr>`
       );
     }
   });
@@ -1851,7 +1941,7 @@ async function buildTemplateDocxBuffer(
       }
       outZip.file(
         `word/${fileName}`,
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:${root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:${root}>`
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:${root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${EMPTY_LINE_XML}</w:${root}>`
       );
     }
   }
@@ -2057,7 +2147,20 @@ function selectUniformPlainProfile(
       const body = plainVariantBodyXML(v, info, candidate);
       return estimateA4PageCount(body, defaultA4SectionXML(candidate), candidate) <= 4;
     });
-  return candidates.find(fits) ?? candidates[candidates.length - 1];
+  const chosen = candidates.find(fits) ?? candidates[candidates.length - 1];
+
+  const measure = (profile: DocxLayoutProfile) =>
+    measureFit(
+      variants.map((v) => plainVariantBodyXML(v, info, profile)),
+      defaultA4SectionXML(profile),
+      profile,
+      "",
+      info.pageFitMode
+    );
+  const measured = measure(chosen);
+  if (!measured.isTooLong && measured.closeCalls === 0) return chosen;
+  const snug = snugProfile(chosen);
+  return isBetterFit(measure(snug), measured) ? snug : chosen;
 }
 
 async function buildPlainDocxBuffer(

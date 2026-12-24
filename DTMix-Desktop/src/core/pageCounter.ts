@@ -1,6 +1,13 @@
 import { extractRawTopLevelBlocks, intAttribute } from "./layoutProfiles";
 import type { DocxLayoutProfile } from "./types";
-import { unescapeXml } from "./xmlUtils";
+import {
+  flattenGraphics,
+  flattenMath,
+  inlinePieces,
+  isOn,
+  TEXT_DOWN_EM,
+  TEXT_UP_EM,
+} from "./textMetrics";
 
 /**
  * Counts the pages Word will lay an exam out on, by breaking its text into
@@ -9,40 +16,8 @@ import { unescapeXml } from "./xmlUtils";
  * is odd or even, so it must not lean either way.
  */
 
-// Advance widths of Times New Roman, in 1/1000 em, for U+0020..U+007E.
-const REGULAR_WIDTHS = [
-  250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500,
-  500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722,
-  722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333,
-  278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
-  500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
-];
-const BOLD_WIDTHS = [
-  250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500,
-  500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667, 611, 778,
-  778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333,
-  278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
-  556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
-];
-/** Letters that are not a plain letter plus an accent, and common symbols: [regular, bold]. */
-const OTHER_WIDTHS: Record<string, [number, number]> = {
-  "đ": [500, 556], "Đ": [722, 722], "ơ": [529, 554], "Ơ": [722, 778], "ư": [542, 600], "Ư": [776, 796],
-  "…": [1000, 1000], "°": [400, 400], "·": [333, 333], "–": [500, 500],
-  "’": [333, 333], "‘": [333, 333], "“": [444, 500], "”": [444, 500],
-};
-/** Line height of Times New Roman at single spacing, in em. */
-const LINE_EM = 1.15;
 /** How far Word narrows the spaces of a justified line to fit one more word in. */
 const JUSTIFIED_SPACE_SHRINK = 0.2;
-
-function charWidthEm(char: string, bold: boolean): number {
-  const marks = char.normalize("NFD");
-  // Tone marks add no width, but the horn of ơ and ư does.
-  const base = marks.includes("\u031b") ? (marks[0] + "\u031b").normalize("NFC") : marks[0];
-  const other = OTHER_WIDTHS[base];
-  if (other) return other[bold ? 1 : 0] / 1000;
-  return ((bold ? BOLD_WIDTHS : REGULAR_WIDTHS)[base.charCodeAt(0) - 32] ?? 550) / 1000;
-}
 
 /** The paragraph settings that decide line height and spacing; absent ones come from styles. */
 interface ParagraphLook {
@@ -94,15 +69,26 @@ class StyleSheet {
     return { ...this.look(parent, depth + 1), ...paragraphLook(style) };
   }
 
+  /** Size of text in a paragraph with no settings of its own. */
+  get textSize(): number | null {
+    return this.paragraph("", null).size ?? null;
+  }
+
   paragraph(pPr: string, tableStyle: string | null): ParagraphLook {
+    // Run settings here are those of the paragraph mark, not of the text.
+    const { size: _markSize, ...own } = paragraphLook(pPr);
     const id = pPr.match(/<w:pStyle\s+w:val="([^"]+)"/)?.[1] ?? this.defaultParagraphStyle;
     return {
       ...this.documentDefaults,
       ...this.look(tableStyle),
       ...this.look(id),
-      ...paragraphLook(pPr),
+      ...own,
     };
   }
+}
+
+export function defaultTextSize(stylesXML: string): number | null {
+  return new StyleSheet(stylesXML).textSize;
 }
 
 interface LayoutContext {
@@ -122,47 +108,13 @@ interface FlowItem {
   breakAfter: boolean;
 }
 
-const GRAPHIC_REGEX =
-  /<w:drawing\b[\s\S]*?<\/w:drawing>|<w:pict\b[\s\S]*?<\/w:pict>|<w:object\b[\s\S]*?<\/w:object>/g;
-const INLINE_TOKEN_REGEX =
-  /<w:rPr>[\s\S]*?<\/w:rPr>|<w:r[ >]|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<m:t(?:\s[^>]*)?>([^<]*)<\/m:t>|<w:tab\/>|<w:br\b[^>]*>|<m:f>|<graphic\b[^>]*>/g;
-
-/** Replaces each picture or equation object by one empty tag with its size. */
-function flattenGraphics(xml: string): string {
-  return xml
-    .replace(/<mc:Fallback\b[\s\S]*?<\/mc:Fallback>/g, "")
-    .replace(/<w:sdtPr\b[\s\S]*?<\/w:sdtPr>|<w:sdtEndPr\b[\s\S]*?<\/w:sdtEndPr>|<\/?w:sdt(?:Content)?>/g, "")
-    .replace(GRAPHIC_REGEX, (graphic) => {
-      const extent = graphic.match(/<wp:extent\b[^>]*>/)?.[0];
-      let width = 0;
-      let height = 0;
-      if (extent) {
-        width = (intAttribute("cx", extent) ?? 0) / 12700;
-        height = (intAttribute("cy", extent) ?? 0) / 12700;
-      } else {
-        width = parseFloat(graphic.match(/[";\s]width\s*:\s*([\d.]+)\s*pt/i)?.[1] ?? "0");
-        height = parseFloat(graphic.match(/[";\s]height\s*:\s*([\d.]+)\s*pt/i)?.[1] ?? "0");
-      }
-      const floats = graphic.includes("<wp:anchor") || /position\s*:\s*absolute/i.test(graphic);
-      // Text runs over or behind a picture that has no wrapping.
-      if (floats && (graphic.includes("<wp:wrapNone") || !extent)) return "";
-      const wrap = !floats ? "inline" : graphic.includes("<wp:wrapTopAndBottom") ? "block" : "square";
-      return `<graphic w="${width}" h="${height}" wrap="${wrap}"/>`;
-    });
-}
-
 function innerXML(block: string): string {
   return block.slice(block.indexOf(">") + 1, block.lastIndexOf("</"));
 }
 
-function isOn(tag: string, xml: string): boolean {
-  const m = xml.match(new RegExp(`<w:${tag}(?:\\s[^>]*)?/>`));
-  return m !== null && !/w:val="(?:0|false|off)"/.test(m[0]);
-}
-
 function paragraphItem(xml: string, widthPt: number, context: LayoutContext): FlowItem {
   const pPr = xml.match(/<w:pPr>[\s\S]*?<\/w:pPr>/)?.[0] ?? "";
-  const content = pPr ? xml.replace(pPr, "") : xml;
+  const content = flattenMath(pPr ? xml.replace(pPr, "") : xml);
   const look = context.styles.paragraph(pPr, context.tableStyle);
   const indent = pPr.match(/<w:ind\b[^>]*\/>/)?.[0] ?? "";
   const points = (name: string, tag: string) => (tag ? (intAttribute(name, tag) ?? 0) / 20 : 0);
@@ -176,53 +128,65 @@ function paragraphItem(xml: string, widthPt: number, context: LayoutContext): Fl
 
   const lineRule = look.lineRule ?? "auto";
   const lineValue = look.line ?? 240;
-  const lineHeight = (textSize: number, extra: number, graphic: number): number => {
-    const text = textSize * LINE_EM;
+  const defaultSize = look.size ?? context.fontSizePt;
+  const markSize = paragraphLook(pPr).size ?? defaultSize;
+  const emptyLine = { size: 0, up: 0, down: 0, graphic: 0 };
+  const lineHeight = ({ size, up, down, graphic }: typeof emptyLine): number => {
     if (lineRule === "exact") return lineValue / 20;
-    const natural = Math.max(text + extra, graphic > 0 ? graphic + textSize * 0.22 : 0);
+    const textSize = size || markSize;
+    const text = Math.max(up, textSize * TEXT_UP_EM) + Math.max(down, textSize * TEXT_DOWN_EM);
+    const natural = Math.max(text, graphic > 0 ? graphic + textSize * 0.22 : 0);
     if (lineRule === "atLeast") return Math.max(natural, lineValue / 20);
-    return natural + (text + extra) * (lineValue / 240 - 1);
+    return natural + text * (lineValue / 240 - 1);
   };
 
-  const sizeOf = (rPr: string) => (intAttribute("w:val", rPr.match(/<w:sz\s[^>]*>/)?.[0] ?? "") ?? 0) / 2;
-  const defaultSize = look.size ?? context.fontSizePt;
   const lines: number[] = [];
   let blockHeight = 0;
   let breakAfter = false;
-  let size = defaultSize;
-  let bold = false;
 
   let x = left + firstLine;
-  let word = 0;
   let spaces = 0;
-  let lineSize = 0;
-  let lineExtra = 0;
-  let lineGraphic = 0;
+  let line = { ...emptyLine };
+  let word = { ...emptyLine, width: 0 };
   const endLine = () => {
-    lines.push(lineHeight(lineSize || defaultSize, lineExtra, lineGraphic));
+    lines.push(lineHeight(line));
     x = left;
     spaces = 0;
-    lineSize = 0;
-    lineExtra = 0;
-    lineGraphic = 0;
+    line = { ...emptyLine };
   };
   // Moves the pending word to the line, or to a new one when it does not fit.
   const endWord = () => {
     const slack = look.justified ? spaces * JUSTIFIED_SPACE_SHRINK : 0;
-    if (word > 0 && x + word > right + slack + 0.01 && x > left) endLine();
-    x += word;
-    word = 0;
+    if (word.width > 0 && x + word.width > right + slack + 0.01 && x > left) endLine();
+    x += word.width;
+    line = {
+      size: Math.max(line.size, word.size),
+      up: Math.max(line.up, word.up),
+      down: Math.max(line.down, word.down),
+      graphic: Math.max(line.graphic, word.graphic),
+    };
+    word = { ...emptyLine, width: 0 };
   };
 
-  for (const m of content.matchAll(INLINE_TOKEN_REGEX)) {
-    const token = m[0];
-    if (token.startsWith("<w:rPr")) {
-      size = sizeOf(token) || defaultSize;
-      bold = isOn("b", token);
-    } else if (/^<w:r[ >]/.test(token)) {
-      size = defaultSize;
-      bold = false;
-    } else if (token.startsWith("<w:tab")) {
+  for (const piece of inlinePieces(content, defaultSize)) {
+    if (piece.kind === "text") {
+      if (piece.char === " ") {
+        endWord();
+        x += piece.width;
+        spaces += piece.width;
+        line.size = Math.max(line.size, piece.size);
+      } else {
+        word.width += piece.width;
+        word.size = Math.max(word.size, piece.size);
+        if (piece.char === "-" || piece.char === "–") endWord();
+      }
+    } else if (piece.kind === "math") {
+      if (word.up > 0) endWord();
+      word.width += piece.width;
+      word.size = Math.max(word.size, piece.size);
+      word.up = Math.max(word.up, piece.up);
+      word.down = Math.max(word.down, piece.down);
+    } else if (piece.kind === "tab") {
       endWord();
       const stop = stops.find((s) => s.at > x + 0.01);
       if (!stop || stop.isLeft) {
@@ -230,36 +194,17 @@ function paragraphItem(xml: string, widthPt: number, context: LayoutContext): Fl
         if (next > right) endLine();
         else x = next;
       }
-    } else if (token.startsWith("<w:br")) {
+    } else if (piece.kind === "break") {
       endWord();
-      if (token.includes('w:type="page"')) breakAfter = true;
+      if (piece.isPageBreak) breakAfter = true;
       else endLine();
-    } else if (token === "<m:f>") {
-      lineExtra = Math.max(lineExtra, size * 0.4);
-    } else if (token.startsWith("<graphic")) {
-      const [width, height] = Array.from(token.matchAll(/"([\d.]+)"/g), (v) => parseFloat(v[1]));
-      if (token.includes('wrap="block"')) {
-        blockHeight += height;
-      } else if (token.includes('wrap="inline"')) {
-        endWord();
-        if (x + width > right + 0.01 && x > left) endLine();
-        x += width;
-        lineGraphic = Math.max(lineGraphic, height);
-      }
-    } else {
-      const text = unescapeXml(m[1] ?? m[2] ?? "");
-      for (const char of text) {
-        const width = charWidthEm(char, bold) * size;
-        if (char === " ") {
-          endWord();
-          x += width;
-          spaces += width;
-        } else {
-          word += width;
-          if (char === "-" || char === "–") endWord();
-        }
-        lineSize = Math.max(lineSize, size);
-      }
+    } else if (piece.wrap === "block") {
+      blockHeight += piece.height;
+    } else if (piece.wrap === "inline") {
+      endWord();
+      word.width = piece.width;
+      word.graphic = piece.height;
+      endWord();
     }
   }
   endWord();
@@ -362,11 +307,13 @@ function flowItems(xml: string, widthPt: number, context: LayoutContext): FlowIt
   });
 }
 
+/** `headroom` is the share of each page to leave empty, to see whether a count is a close call. */
 export function countExamPages(
   xml: string,
   sectionXML: string,
   profile: DocxLayoutProfile,
-  stylesXML = ""
+  stylesXML = "",
+  headroom = 0
 ): number {
   const pgSz = sectionXML.match(/<w:pgSz\b[^>]*\/>/)?.[0] ?? "";
   const pgMar = sectionXML.match(/<w:pgMar\b[^>]*\/>/)?.[0] ?? "";
@@ -379,10 +326,13 @@ export function countExamPages(
     twips("w:left", pgMar, profile.marginLeftTwips) -
     twips("w:right", pgMar, profile.marginRightTwips) -
     twips("w:gutter", pgMar, 0);
+  // A footer that does not fit in the margin takes its room from the text.
+  const footerTop =
+    twips("w:footer", pgMar, profile.footerTwips) + 20 * profile.fontSizePt * (TEXT_UP_EM + TEXT_DOWN_EM);
+  const bottom = Math.max(twips("w:bottom", pgMar, profile.marginBottomTwips), footerTop);
   const pageHeight =
-    (twips("w:h", pgSz, 16838) -
-      twips("w:top", pgMar, profile.marginTopTwips) -
-      twips("w:bottom", pgMar, profile.marginBottomTwips)) /
+    ((1 - headroom) *
+      (twips("w:h", pgSz, 16838) - twips("w:top", pgMar, profile.marginTopTwips) - bottom)) /
     20;
 
   const width = (textWidth - (columns - 1) * twips("w:space", cols, 720)) / columns;

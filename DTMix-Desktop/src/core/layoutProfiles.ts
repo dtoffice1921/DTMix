@@ -103,6 +103,23 @@ export const A4_FOUR_PAGE_CANDIDATES: DocxLayoutProfile[] = [
   COMPACT_12PT,
 ];
 
+/** The same profile with less space between paragraphs, and a little wider if it was tight already. */
+export function snugProfile(profile: DocxLayoutProfile): DocxLayoutProfile {
+  const isTight = profile.stemBeforeTwips === 0;
+  return {
+    ...profile,
+    stemBeforeTwips: isTight ? 0 : 20,
+    stemAfterTwips: 0,
+    optionBeforeTwips: 0,
+    optionAfterTwips: isTight ? 0 : 10,
+    partHeaderBeforeTwips: Math.min(profile.partHeaderBeforeTwips, 20),
+    partHeaderAfterTwips: 0,
+    marginLeftTwips: isTight ? Math.min(profile.marginLeftTwips, 680) : profile.marginLeftTwips,
+    marginRightTwips: isTight ? Math.min(profile.marginRightTwips, 680) : profile.marginRightTwips,
+    dropsBlankParagraphs: profile.forceUniformFontSize,
+  };
+}
+
 export function intAttribute(name: string, tag: string): number | null {
   const needle = `${name}="`;
   let idx = tag.indexOf(needle);
@@ -162,16 +179,12 @@ export function rightTextMargin(section: string): number {
   return Math.max(1000, width - left - right - gutter);
 }
 
-export function optionColumnLimits(
-  printableWidth: number,
-  fontSizePt: number
-): { quarterStep: number; halfStep: number; maxChars1Col: number; maxChars2Col: number } {
-  const quarterStep = Math.max(2100, Math.floor((printableWidth - 400) / 4));
-  const halfStep = Math.max(4200, Math.floor((printableWidth - 400) / 2));
-  const fontPt = Math.max(12, fontSizePt);
-  const maxChars1Col = Math.max(15, Math.floor((quarterStep / 20.0 - 12.0) / (fontPt * 0.48)));
-  const maxChars2Col = Math.max(36, Math.floor((halfStep / 20.0 - 14.0) / (fontPt * 0.45)));
-  return { quarterStep, halfStep, maxChars1Col, maxChars2Col };
+/** Width of the text a line can hold: the page between its margins, or one of its columns. */
+export function columnTextWidth(section: string): number {
+  const cols = section.match(/<w:cols\b[^>]*>/)?.[0] ?? "";
+  const count = Math.max(1, (cols ? intAttribute("w:num", cols) : null) ?? 1);
+  const space = (cols ? intAttribute("w:space", cols) : null) ?? 720;
+  return Math.max(1000, Math.floor((rightTextMargin(section) - (count - 1) * space) / count));
 }
 
 export function adjustedSectionProperties(
