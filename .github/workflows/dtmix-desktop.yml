@@ -38,18 +38,10 @@ jobs:
       - run: npm test
 
   build:
+    # The macOS app is built on a Mac with "npm run pack:mac" and added to the
+    # draft release by hand: hosted macOS runners are often out of capacity.
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows
-            os: windows-latest
-          - name: macos
-            # The universal app (Apple Silicon + Intel) builds on either kind
-            # of runner; hosted Apple Silicon runners are often out of capacity.
-            os: macos-15-intel
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -58,15 +50,12 @@ jobs:
           cache: npm
           cache-dependency-path: DTMix-Desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: DTMix-Desktop/src-tauri -> target
       - run: npm ci
 
       - name: Build Windows installer and portable exe
-        if: matrix.name == 'windows'
         shell: bash
         run: |
           npm run pack:win
@@ -75,21 +64,11 @@ jobs:
           cp src-tauri/target/release/bundle/nsis/*-setup.exe "release/DTMix.Setup.${VERSION}.exe"
           cp src-tauri/target/release/dtmix.exe "release/DTMix.${VERSION}.exe"
 
-      - name: Build macOS universal app (Apple Silicon + Intel)
-        if: matrix.name == 'macos'
-        run: |
-          npm run pack:mac
-          VERSION=$(node -p "require('./package.json').version")
-          mkdir -p release
-          ditto -c -k --sequesterRsrc --keepParent \
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/DTMix.app \
-            "release/DTMix-${VERSION}-universal-mac.zip"
-
       - name: Report sizes
         shell: bash
         run: |
           {
-            echo "### DTMix ${{ matrix.name }}"
+            echo "### DTMix windows"
             echo '| File | Size |'
             echo '|---|---|'
             for f in release/*; do
@@ -100,7 +79,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: dtmix-${{ matrix.name }}
+          name: dtmix-windows
           path: DTMix-Desktop/release/*
           if-no-files-found: error
 

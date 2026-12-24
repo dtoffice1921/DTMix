@@ -57,7 +57,7 @@ npm run pack:mac   # Đóng gói bản macOS universal (.app) — cần chạy t
 npm run pack:win   # Đóng gói bộ cài Windows (.exe) — cần chạy trên Windows
 ```
 
-Bộ cài Windows và macOS được GitHub Actions tự build ([`.github/workflows/dtmix-desktop.yml`](./.github/workflows/dtmix-desktop.yml)) mỗi khi `DTMix-Desktop/` thay đổi; tệp build nằm trong mục *Artifacts* của lượt chạy.
+Bộ cài Windows được GitHub Actions tự build ([`.github/workflows/dtmix-desktop.yml`](./.github/workflows/dtmix-desktop.yml)) mỗi khi `DTMix-Desktop/` thay đổi; tệp build nằm trong mục *Artifacts* của lượt chạy. Bản macOS được build trên máy Mac bằng `npm run pack:mac`.
 
 ### Phát hành phiên bản cập nhật mới cho người dùng
 
@@ -65,11 +65,19 @@ Bộ cài Windows và macOS được GitHub Actions tự build ([`.github/workfl
 
 1. Tăng `"version"` trong `DTMix-Desktop/package.json` lên `"2.1.0"` và đẩy lên `main`.
 2. Tạo và đẩy tag `v2.1.0` (`git tag v2.1.0 && git push origin v2.1.0`).
-3. GitHub Actions build bản Windows và macOS rồi tạo một **bản nháp** Release `v2.1.0` có sẵn:
-   - `DTMix.Setup.2.1.0.exe`
-   - `DTMix.2.1.0.exe`
-   - `DTMix-2.1.0-universal-mac.zip`
-4. Viết ghi chú phát hành và bấm **Publish release**. Người dùng đang mở DTMix chỉ cần nhấn **Cập nhật** trên thanh tiêu đề để tải và cài bản mới.
+3. GitHub Actions build bản Windows rồi tạo một **bản nháp** Release `v2.1.0` có sẵn `DTMix.Setup.2.1.0.exe` và `DTMix.2.1.0.exe`.
+4. Trên máy Mac, từ đúng tag đó, build bản macOS và thêm vào bản nháp (cần thêm target `aarch64-apple-darwin` và `x86_64-apple-darwin` bằng `rustup target add`):
+
+   ```bash
+   cd DTMix-Desktop
+   npm run pack:mac
+   ditto -c -k --sequesterRsrc --keepParent \
+     src-tauri/target/universal-apple-darwin/release/bundle/macos/DTMix.app \
+     DTMix-2.1.0-universal-mac.zip
+   gh release upload v2.1.0 DTMix-2.1.0-universal-mac.zip
+   ```
+
+5. Kiểm tra bản nháp đã có đủ 3 tệp, viết ghi chú phát hành và bấm **Publish release**. Người dùng đang mở DTMix chỉ cần nhấn **Cập nhật** trên thanh tiêu đề để tải và cài bản mới.
 
 ---
 
