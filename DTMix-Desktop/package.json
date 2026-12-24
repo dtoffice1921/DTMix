@@ -1,6 +1,6 @@
 {
   "name": "dtmix-desktop",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "DTMix – Ứng dụng trộn đề trắc nghiệm từ file Word đa nền tảng (Windows & macOS), chạy trên Tauri",
   "author": "Van Loi Nguyen",
   "license": "ISC",
