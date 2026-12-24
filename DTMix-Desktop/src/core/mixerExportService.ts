@@ -13,6 +13,15 @@ import {
   sectionEndParagraph,
   stringAttribute,
 } from "./layoutProfiles";
+import {
+  extractParagraphsFromTable,
+  gatheredLabel,
+  gatheringOptions,
+  hasVisual,
+  optionParagraphsFromTable,
+  startingLabel,
+  withoutOptionMarks,
+} from "./optionBlocks";
 import { countExamPages, defaultTextSize } from "./pageCounter";
 import { inlineWidth } from "./textMetrics";
 import {
@@ -484,7 +493,13 @@ function replacingSubject(header: string, info: ExamExportInfo): string {
 
 function replacingHeaderFields(xml: string, info: ExamExportInfo, code: number): string {
   const phan1Idx = xml.search(/PHẦN I/i);
-  const cutoff = phan1Idx !== -1 ? phan1Idx : Math.min(16000, xml.length);
+  let cutoff = phan1Idx !== -1 ? phan1Idx : Math.min(16000, xml.length);
+  // "Điện từ trường" in a question is not the name of the school.
+  for (const m of xml.slice(0, cutoff).matchAll(/<w:p[ >](?:(?!<w:p[ >])[\s\S])*?<\/w:p>/g)) {
+    if (detectedQuestionNumber(visibleText(m[0]).trim()) === null) continue;
+    cutoff = m.index ?? cutoff;
+    break;
+  }
   const headerSlice = replacingSubject(xml.slice(0, cutoff), info);
   const tailSlice = xml.slice(cutoff);
 
@@ -694,6 +709,14 @@ function renderPlainMixedQuestion(
   return blocks;
 }
 
+/** Where the options of a question start among its blocks, or its number of blocks. */
+function indexOfFirstOption(blocks: string[], trueFalse: boolean): number {
+  const gathered = blocks.findIndex((block, i) => i > 0 && gatheredLabel(block) !== null);
+  if (gathered !== -1) return gathered;
+  const found = blocks.findIndex((block, i) => i > 0 && isOptionOrAssertionText(visibleText(block), trueFalse));
+  return found === -1 ? blocks.length : found;
+}
+
 function renderEditedOptionsWithSourceStem(
   source: TemplateQuestion,
   mixed: MixedQuestion,
@@ -703,13 +726,7 @@ function renderEditedOptionsWithSourceStem(
   const blocks = source.blocks;
   if (blocks.length === 0) return renderPlainMixedQuestion(mixed, profile, area);
   const isTrueFalse = mixed.type === "trueFalse";
-  let firstOptionIndex = blocks.length;
-  for (let i = 1; i < blocks.length; i++) {
-    if (isOptionOrAssertionText(visibleText(blocks[i]), isTrueFalse)) {
-      firstOptionIndex = i;
-      break;
-    }
-  }
+  const firstOptionIndex = indexOfFirstOption(blocks, isTrueFalse);
   const stemBlocks = blocks.slice(0, firstOptionIndex);
   const splitFirst = splitStemIfContainsImage(stemBlocks[0]);
   if (splitFirst.length > 1) {
@@ -827,30 +844,6 @@ function splitCombinedParagraphRuns(block: string, trueFalse: boolean): string {
   return prefix + newRuns.join("") + suffix;
 }
 
-function extractParagraphsFromTable(tableXML: string): string[] {
-  const regex = /<\/?(?:w:p)(?:\s[^<>]*?)?\/?>/g;
-  let depth = 0;
-  let startIdx: number | null = null;
-  const paragraphs: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(tableXML)) !== null) {
-    const token = m[0];
-    if (token.startsWith("</")) {
-      if (depth > 0) depth--;
-      if (depth === 0 && startIdx !== null) {
-        paragraphs.push(tableXML.slice(startIdx, m.index + token.length));
-        startIdx = null;
-      }
-    } else if (token.endsWith("/>")) {
-      if (depth === 0) paragraphs.push(token);
-    } else {
-      if (depth === 0) startIdx = m.index;
-      depth++;
-    }
-  }
-  return paragraphs;
-}
-
 function choiceText(xml: string, trueFalse: boolean): { label: string; content: string } | null {
   const text = visibleText(xml).trim();
   const regex = trueFalse ? CHOICE_TEXT_TF_REGEX : CHOICE_TEXT_MC_REGEX;
@@ -949,65 +942,6 @@ function reorderedOptionTable(
   return result;
 }
 
-function hasVisual(xml: string): boolean {
-  return /<w:drawing\b|<m:oMath\b|<w:pict\b|<w:object\b/.test(xml);
-}
-
-function startingLabel(xml: string, trueFalse: boolean): string | null {
-  const label = visibleText(xml).match(trueFalse ? OPT_START_TF_REGEX : OPT_START_MC_REGEX)?.[1];
-  return label ? (trueFalse ? label.toLowerCase() : label.toUpperCase()) : null;
-}
-
-/** Adds what `extra` holds to the end of `paragraph`, on a new line if it is more text. */
-function joiningParagraphs(paragraph: string, extra: string): string {
-  const end = paragraph.lastIndexOf("</w:p>");
-  const extraEnd = extra.lastIndexOf("</w:p>");
-  if (end === -1 || extraEnd === -1) return paragraph;
-  const runs = extra
-    .slice(extra.indexOf(">") + 1, extraEnd)
-    .replace(PPR_BLOCK_REGEX, "")
-    .replace(/<w:pPr\b[^>]*\/>/, "");
-  const label = visibleText(paragraph).trim();
-  const isLabelOnly = label.length <= 2 && !hasVisual(paragraph);
-  const lineBreak = isLabelOnly || visibleText(extra).trim() === "" ? "" : "<w:r><w:br/></w:r>";
-  return paragraph.slice(0, end) + lineBreak + runs + paragraph.slice(end);
-}
-
-/**
- * Takes the options out of a table, one paragraph each. Null when they cannot
- * be told apart, or when a cell holds something that only stays in place there.
- */
-function optionParagraphsFromTable(tableXML: string, trueFalse: boolean): string[] | null {
-  if (tableXML.indexOf("<w:tbl>", 1) !== -1 || tableXML.indexOf("<w:tbl ", 1) !== -1) return null;
-  if (tableXML.includes("<wp:anchor") || /position\s*:\s*absolute/i.test(tableXML)) return null;
-
-  const options: string[] = [];
-  const unlabelled: string[] = [];
-  for (const cell of tableXML.match(TC_BLOCK_REGEX) ?? []) {
-    let isInOption = false;
-    let loose = "";
-    for (const paragraph of extractParagraphsFromTable(cell)) {
-      if (visibleText(paragraph).trim() === "" && !hasVisual(paragraph)) continue;
-      if (startingLabel(paragraph, trueFalse) !== null) {
-        options.push(paragraph);
-        isInOption = true;
-      } else if (isInOption) {
-        options.push(joiningParagraphs(options.pop() ?? "", paragraph));
-      } else {
-        loose = loose === "" ? paragraph : joiningParagraphs(loose, paragraph);
-      }
-    }
-    if (loose !== "") unlabelled.push(loose);
-  }
-  if (options.length === 0) return null;
-  if (unlabelled.length === 0) return options;
-
-  // Labels in cells of their own: the content is beside, above or below them.
-  const isLabelOnly = (xml: string) => visibleText(xml).trim().length <= 2 && !hasVisual(xml);
-  if (unlabelled.length !== options.length || !options.every(isLabelOnly)) return null;
-  return options.map((option, index) => joiningParagraphs(option, unlabelled[index]));
-}
-
 /** Splits paragraphs into options; `rest` is the pictures that stand after or between them. */
 function extractOptionData(
   optionBlocks: string[],
@@ -1027,6 +961,17 @@ function extractOptionData(
   const isOnePerParagraph = paragraphLabels === order.slice(0, expectedCount);
 
   for (const originalBlock of optionBlocks) {
+    const label = gatheredLabel(originalBlock);
+    if (label !== null) {
+      const pPr = originalBlock.match(PPR_BLOCK_REGEX)?.[0] ?? "";
+      const content = originalBlock.slice(originalBlock.indexOf(">") + 1, originalBlock.lastIndexOf("</w:p>"));
+      allSegments.push({
+        label,
+        pPr: pPr || "<w:pPr/>",
+        runs: cleanOptionRuns(content.startsWith(pPr) ? content.slice(pPr.length) : content),
+      });
+      continue;
+    }
     if (visibleText(originalBlock).trim() === "") {
       if (hasVisual(originalBlock)) rest.push(originalBlock);
       continue;
@@ -1177,13 +1122,7 @@ function renderQuestion(
   const desiredOptions = isTrueFalse ? mixed.assertions : mixed.options;
   const sourceIndices = isTrueFalse ? mixed.sourceAssertionIndices : mixed.sourceOptionIndices;
 
-  let firstOptionIndex = blocks.length;
-  for (let i = 1; i < blocks.length; i++) {
-    if (isOptionOrAssertionText(visibleText(blocks[i]), isTrueFalse)) {
-      firstOptionIndex = i;
-      break;
-    }
-  }
+  const firstOptionIndex = indexOfFirstOption(blocks, isTrueFalse);
   const stemBlocks = blocks.slice(0, firstOptionIndex);
   const rawOptionBlocks = blocks.slice(firstOptionIndex);
 
@@ -1200,8 +1139,11 @@ function renderQuestion(
     stemBlocks[i] = cleanStemParagraph(stemBlocks[i], profile);
   }
 
-  if (desiredOptions.length === 0 || rawOptionBlocks.length === 0) {
-    return [...stemBlocks, ...rawOptionBlocks];
+  if (desiredOptions.length === 0) return [...stemBlocks, ...rawOptionBlocks];
+  if (rawOptionBlocks.length === 0) {
+    // The options stand inside the stem, as in a table that holds the whole question.
+    const isShuffled = sourceIndices.some((source, position) => source !== position);
+    return isShuffled && !blocks.some(hasVisual) ? renderPlainMixedQuestion(mixed, profile, area) : stemBlocks;
   }
 
   const halfPts = Math.max(24, profile.fontSizePt * 2);
@@ -1247,6 +1189,16 @@ function renderQuestion(
     return [...stemBlocks, ...rows, ...pictures];
   }
 
+  // The options of the file cannot be told apart. Printing them as they stand would
+  // no longer match the answer key, so they come from the text that was imported.
+  const unmatched = (): string[] => {
+    if (desiredOptions.some((option) => option.includes("[Công thức]"))) {
+      return [...stemBlocks, ...optionBlocks.map((o) => normalizeOptionSpacingInContainer(o, profile))];
+    }
+    const others = optionBlocks.filter((o) => choiceText(o, isTrueFalse) === null && !isPureBlankParagraph(o));
+    return [...stemBlocks, ...renderPlainOptionsBlocks(mixed, profile, area), ...others];
+  };
+
   const choiceBlocks: Array<{ index: number; label: string; content: string }> = [];
   blocks.forEach((blk, index) => {
     const choice = choiceText(blk, isTrueFalse);
@@ -1281,7 +1233,7 @@ function renderQuestion(
   }
 
   if (choiceBlocks.length < desiredOptions.length || choiceBlocks.length === 0) {
-    return [...stemBlocks, ...optionBlocks.map((o) => normalizeOptionSpacingInContainer(o, profile))];
+    return unmatched();
   }
 
   const insertionIndex = choiceBlocks[0].index;
@@ -1301,12 +1253,12 @@ function renderQuestion(
     } else {
       const wanted = choiceText(option, isTrueFalse);
       if (!wanted) {
-        return [...stemBlocks, ...optionBlocks.map((o) => normalizeOptionSpacingInContainer(o, profile))];
+        return unmatched();
       }
       const wantedNorm = normalizedContent(wanted.content);
       const foundIdx = available.findIndex((a) => a.content === wantedNorm);
       if (foundIdx === -1) {
-        return [...stemBlocks, ...optionBlocks.map((o) => normalizeOptionSpacingInContainer(o, profile))];
+        return unmatched();
       }
       found = available.splice(foundIdx, 1)[0];
     }
@@ -1796,13 +1748,18 @@ async function prepareTemplateExportContext(
   const bodyStartTag = "<w:body>";
   const bodyStartIdx = original.indexOf(bodyStartTag);
   const sectionStartIdx = bodyStartIdx !== -1 ? original.indexOf("<w:sectPr", bodyStartIdx + bodyStartTag.length) : -1;
-  const bodyEndIdx = sectionStartIdx !== -1 ? original.indexOf("</w:body>", sectionStartIdx) : -1;
+  const bodyEndIdx = sectionStartIdx !== -1 ? original.lastIndexOf("</w:body>") : -1;
   if (bodyStartIdx === -1 || sectionStartIdx === -1 || bodyEndIdx === -1) {
     throw new Error("File Word mẫu không có phần nội dung hợp lệ.");
   }
 
   const prefix = original.slice(0, bodyStartIdx + bodyStartTag.length);
-  const body = original.slice(bodyStartIdx + bodyStartTag.length, sectionStartIdx);
+  // Every code is one section with the page setup of the first; the questions may
+  // stand after further section breaks.
+  const gathered = gatheringOptions(original);
+  const body = gathered
+    .slice(gathered.indexOf(bodyStartTag) + bodyStartTag.length, gathered.lastIndexOf("</w:body>"))
+    .replace(/<w:sectPr\b[^>]*\/>|<w:sectPr\b[\s\S]*?<\/w:sectPr>/g, "");
   const sectEndTag = "</w:sectPr>";
   const sectCloseIdx = original.indexOf(sectEndTag, sectionStartIdx);
   if (sectCloseIdx === -1) {
@@ -1849,7 +1806,7 @@ async function prepareTemplateExportContext(
   });
   const fontHalfPoints = selected.profile.fontSizePt * 2;
   const renderedBodies = selected.renderedBodies.map((item): RenderedExam => {
-    const body = ensureBodyExamPageCount(sanitizeDocumentBody(item.body), PENDING_PAGE_COUNT, fontHalfPoints);
+    const body = ensureBodyExamPageCount(sanitizeDocumentBody(withoutOptionMarks(item.body)), PENDING_PAGE_COUNT, fontHalfPoints);
     const pages = countExamPages(body, metricsSection, selected.profile, stylesXML);
     return { code: item.code, body: ensureBodyExamPageCount(body, pages, fontHalfPoints), pages };
   });

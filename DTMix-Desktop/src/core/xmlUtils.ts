@@ -40,7 +40,8 @@ const KEEP_TAG_REGEX =
 const T_TAG_CAPTURE_REGEX = /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>/g;
 const EMPTY_RUN_REGEX =
   /<w:r\b[^>]*>(?:\s*(?:<w:rPr\b[^>]*\/>|<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>))?\s*<\/w:r>/g;
-const EMPTY_TEXT_ONLY_RUN_REGEX = /<w:r\b[^>]*>\s*<w:t(?:\s+[^>]*)?>\s*<\/w:t>\s*<\/w:r>/g;
+// A run that holds only a space keeps the words around it apart.
+const EMPTY_TEXT_ONLY_RUN_REGEX = /<w:r\b[^>]*>\s*<w:t(?:\s+[^>]*)?><\/w:t>\s*<\/w:r>/g;
 const LEADING_WS_RUN_REGEX = /^\s*<w:r\b[^>]*>(?:(?!<\/w:r>).)*?<\/w:r>\s*/s;
 const TRAILING_WS_RUN_REGEX = /\s*<w:r\b[^>]*>(?:(?!<\/w:r>).)*?<\/w:r>\s*$/s;
 const LEADING_TABS_IN_RUN_REGEX =
@@ -222,7 +223,7 @@ function splitBlockIfInstructionAndQuestion(block: string): string[] {
   return [`${openTag}${pPr}${p1Body}</w:p>`, `${openTag}${pPr}${p2Body}</w:p>`];
 }
 
-function splitParagraphAtSoftBreaks(block: string): string[] {
+export function splitParagraphAtSoftBreaks(block: string): string[] {
   if (!block.startsWith("<w:p") || block.startsWith("<w:pPr") || !block.includes("<w:br")) {
     return [block];
   }
@@ -743,6 +744,11 @@ export function splitStemIfContainsImage(xml: string): string[] {
     }
   }
   if (pDepth !== 1 || hyperlinkDepth !== 0 || altContentDepth !== 0) return [xml];
+  // A picture anchored in front of the text goes below it, as the others do.
+  if (visibleText(`${beforeImg}</w:p>`).trim() === "") {
+    const text = xml.slice(0, target.index) + xml.slice(target.index + target[0].length);
+    if (visibleText(text).trim() !== "") return [...splitStemIfContainsImage(text), `<w:p>${target[0]}</w:p>`];
+  }
   return [`${beforeImg}</w:p>`, `<w:p>${xml.slice(target.index)}`];
 }
 

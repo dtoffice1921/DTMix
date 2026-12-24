@@ -1019,6 +1019,109 @@ test("Each question is printed with its own answer even when import and template
   }
 });
 
+test("An option is read and printed whole however it is laid out", async () => {
+  const mark = (text: string, right: boolean) => r(text, { underline: right });
+  const cell = (...paragraphs: string[]) =>
+    `<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr>${paragraphs.join("")}</w:tc>`;
+  const table = (...rows: string[][]) =>
+    `<w:tbl><w:tblPr/><w:tblGrid/>${rows.map((row) => `<w:tr>${row.join("")}</w:tr>`).join("")}</w:tbl>`;
+  const each = (render: (label: string, i: number) => string) => ["A", "B", "C", "D"].map(render);
+  // The right option of question n says "đúng n", in whatever way it is laid out.
+  const text = (n: number, i: number) => (i === 2 ? `đúng ${n}` : `sai ${n}${i}`);
+  const layouts: Array<(n: number) => string> = [
+    // Labels in cells of their own.
+    (n) => table(each((l, i) => cell(p(mark(`${l}.`, i === 2))) + cell(p(r(text(n, i)))))),
+    // Labels above their content, in the same cell.
+    (n) => table(each((l, i) => cell(p(mark(`${l}.`, i === 2)), p(r(text(n, i)))))),
+    // Every option in two paragraphs.
+    (n) => each((l, i) => p(mark(`${l}. ${text(n, i)}`, i === 2)) + p(r(`phần sau ${l}${n}`))).join(""),
+    // One of them in two paragraphs.
+    (n) => each((l, i) => p(mark(`${l}. ${text(n, i)}`, i === 2)) + (i === 1 ? p(r("tiếp theo")) : "")).join(""),
+    // All on one line, and a letter that is not a label.
+    (n) => p(each((l, i) => mark(`${l}. ${text(n, i)} của xe A. `, i === 2)).join("<w:r><w:tab/></w:r>")),
+    // A soft break inside an option.
+    (n) => each((l, i) => p(mark(`${l}. ${text(n, i)}`, i === 2) + "<w:r><w:br/></w:r>" + r("dòng hai"))).join(""),
+  ];
+  const besideStem = `${layouts.length + 1}`;
+  const body = [
+    p(r("PHẦN I. Trắc nghiệm")),
+    ...layouts.map((layout, k) => p(r(`Câu ${k + 1}: Hỏi thứ ${k + 1}?`)) + layout(k + 1)),
+    // Options that start on the line of the question.
+    p(r(`Câu ${besideStem}: Hỏi thứ ${besideStem}? A. sai một B. sai hai `) + mark("C. ", true) + r(`đúng ${besideStem} N. D. sai ba`)),
+  ].join("");
+  const { drafts } = await parseDocxBuffer(await buildDocxBufferFromBodyXML(body), "De.docx");
+  assert.equal(drafts.length, layouts.length + 1);
+  drafts.forEach((draft, k) => {
+    assert.deepEqual(draft.options.map((o) => o[0]).join(""), "ABCD", `layout ${k + 1}`);
+    assert.equal(draft.answerText, "C", `layout ${k + 1}`);
+    assert.match(draft.options[2], new RegExp(`^C\\. đúng ${k + 1}`));
+  });
+  assert.equal(drafts[2].options[1], "B. sai 31 phần sau B3");
+  assert.equal(drafts[2].options[3], "D. sai 33 phần sau D3");
+  assert.equal(drafts[3].options[1], "B. sai 41 tiếp theo");
+
+  const source = await buildDocxBufferFromBodyXML(body);
+  const variants = makeVariants(drafts, 101, 3, true, { "Phần I": 3 });
+  const { zip } = await buildExportPackage({ variants, sourceBytes: source, info: defaultExamInfo() });
+  const files = await JSZip.loadAsync(zip);
+  for (const variant of variants) {
+    const docx = await JSZip.loadAsync(await files.file(`Mã đề ${variant.code}.docx`)!.async("uint8array"));
+    const xml = await docx.file("word/document.xml")!.async("string");
+    assert.ok(!xml.includes("dtmixOption"));
+    const printed = visibleText(xml).replace(/\s+/g, " ");
+    for (const question of variant.questions) {
+      const n = question.stem.match(/thứ (\d)/)![1];
+      const own = printed.slice(printed.indexOf(`Hỏi thứ ${n}?`)).split("Câu ")[0];
+      for (const option of question.options) {
+        assert.ok(own.includes(option.replace(/\s+/g, " ").trim()), `${variant.code}/${n}: ${option} in ${own}`);
+      }
+      assert.match(own, new RegExp(`${question.answerText}\\. ?đúng ${n}`));
+    }
+  }
+});
+
+test("What follows option D stays with its question only when it belongs there", async () => {
+  const numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+  const options = ["A. một", "B. hai", "C. ba", "D. bốn"].map((o) => p(r(o))).join("");
+  const read = async (body: string) =>
+    (await parseDocxBuffer(await buildDocxBufferFromBodyXML(body), "De.docx")).drafts;
+  // The next question has no number at all.
+  const unnumbered = await read([p(r("PHẦN I. Trắc nghiệm")), p(r("Câu 1: Hỏi?")), options, p(r("Một vật rơi. Tính g?")), options].join(""));
+  assert.deepEqual(unnumbered.map((d) => d.stem), ["Hỏi?", "Một vật rơi. Tính g?"]);
+  assert.ok(unnumbered.every((d) => d.options.length === 4 && d.options[3] === "D. bốn"));
+  // Options in two paragraphs each, then a question numbered by Word.
+  const twoEach = ["A. một", "B. hai", "C. ba", "D. bốn"].map((o) => p(r(o)) + p(r("thêm"))).join("");
+  const automatic = await read([p(r("PHẦN I. Trắc nghiệm")), p(r("Hỏi?"), numbered), twoEach, p(r("Hỏi nữa?"), numbered), options].join(""));
+  assert.deepEqual(automatic.map((d) => [d.stem, d.options[3]]), [["Hỏi?", "D. bốn thêm"], ["Hỏi nữa?", "D. bốn"]]);
+  // Bare numbers, and units that look like labels.
+  const numbers = await read(
+    [p(r("Câu 1: Hỏi?")), p(r("A. 5 B. 6 C. 7 D. 8")), p(r("Câu 2: Hỏi?")), p(r("A. 5 C. B. 6 C. C. 7 C. D. 8 C."))].join("")
+  );
+  assert.deepEqual(numbers.map((d) => d.options), [
+    ["A. 5", "B. 6", "C. 7", "D. 8"],
+    ["A. 5 C.", "B. 6 C.", "C. 7 C.", "D. 8 C."],
+  ]);
+  // Sub-questions of an essay are not options.
+  const essay = await read([p(r("PHẦN IV. Tự luận")), p(r("Câu 1: Một vật rơi.")), p(r("a) Tính g.")), p(r("b) Tính v."))].join(""));
+  assert.deepEqual(essay.map((d) => [d.type, d.stem.split("\n").length]), [["essay", 3]]);
+});
+
+test("Questions after a section break keep their pictures, and 'trường' in one is not the school", async () => {
+  const picture = '<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:50pt;height:50pt"/></w:pict></w:r>';
+  const options = ["A. một", "B. hai", "C. ba", "D. bốn"].map((o) => p(r(o))).join("");
+  const section = '<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>';
+  const { combined, codes } = await exportedLines(
+    [
+      p(r("Câu 1: Điện từ ") + r("trường") + r(" là gì?")), options,
+      section,
+      p(r("Câu 2: Xem hình bên.")), p(picture), options,
+    ].join("")
+  );
+  const xml = await combined.file("word/document.xml")!.async("string");
+  assert.equal((xml.match(/<w:pict>/g) ?? []).length, codes.length);
+  for (const lines of codes) assert.ok(lines.some((line) => line.includes("Điện từ trường là gì?")), lines.join("|"));
+});
+
 test("Empty headers and footers of the combined file are too low to push the text down", async () => {
   const { combined } = await exportedLines([p(r("PHẦN I. Trắc nghiệm")), ...threeChoiceQuestions].join(""));
   const names = Object.keys(combined.files).filter((n) => /^word\/(?:header|footer)[^/]*\.xml$/.test(n));

@@ -1,3 +1,4 @@
+import { gatheringOptions, OPTION_ATTRIBUTE } from "./optionBlocks";
 import { fileStem, randomUUID } from "./platform";
 import JSZip from "jszip";
 import sax from "sax";
@@ -293,6 +294,23 @@ export function extractMultipleChoiceOptions(
   return results;
 }
 
+/** The option in a paragraph that is known to hold just that one, and all of it. */
+function wholeOption(
+  label: string,
+  text: string,
+  markedTexts: string[]
+): { label: string; fullOption: string; isMarked: boolean } {
+  const trueFalse = label === label.toLowerCase();
+  const rawContent = text.replace(/^\s*[A-Da-d]\s*[:.)]/, "").trim();
+  const fullOption = `${label}${trueFalse ? ")" : "."} ${rawContent === "" ? "[Công thức]" : rawContent}`;
+  // A mark on the label is one on the option, even if only its first line carries it.
+  const markedStart = markedTexts.join("").trim();
+  const isMarked =
+    new RegExp(`^${label}\\s*[:.)]`).test(markedStart) ||
+    isMarkedChoice(label, rawContent, fullOption, markedTexts, trueFalse);
+  return { label, fullOption, isMarked };
+}
+
 export function extractTrueFalseAssertions(
   text: string,
   markedTexts: string[],
@@ -356,6 +374,8 @@ interface ExtractedParagraph {
   markedTexts: string[];
   hasNumPr: boolean;
   wasInlineSplit: boolean;
+  /** Set when the paragraph holds one whole option and nothing else. */
+  optionLabel?: string;
 }
 
 interface LineState {
@@ -370,6 +390,7 @@ interface LineState {
 interface ParagraphState {
   lines: LineState[];
   hasNumPr: boolean;
+  optionLabel?: string;
 }
 
 interface RunMarkState {
@@ -414,7 +435,7 @@ function extractParagraphsFromDocumentXML(xmlString: string): ExtractedParagraph
     if (fallbackDepth > 0) return;
 
     if (name === "w:p") {
-      paragraphStack.push({ lines: [emptyLineState()], hasNumPr: false });
+      paragraphStack.push({ lines: [emptyLineState()], hasNumPr: false, optionLabel: attrs[OPTION_ATTRIBUTE] });
     }
     if (name === "w:numPr" && paragraphStack.length > 0) {
       paragraphStack[paragraphStack.length - 1].hasNumPr = true;
@@ -539,6 +560,7 @@ function extractParagraphsFromDocumentXML(xmlString: string): ExtractedParagraph
               markedTexts: line.markedTexts,
               hasNumPr: applyNumPr,
               wasInlineSplit: false,
+              optionLabel: finished.optionLabel,
             });
           }
         }
@@ -574,6 +596,19 @@ function extractRelationships(relsXML: string): Record<string, string> {
   return map;
 }
 
+/** Where a new question starts inside a paragraph. */
+export function inlineQuestionStarts(text: string): number[] {
+  QUESTION_SPLIT_REGEX.lastIndex = 0;
+  const starts: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = QUESTION_SPLIT_REGEX.exec(text)) !== null) {
+    const start = m.index + m[0].length;
+    if (start > 0 && start < text.length) starts.push(start);
+    if (m[0].length === 0) QUESTION_SPLIT_REGEX.lastIndex++;
+  }
+  return starts;
+}
+
 function splitIntoSubParagraphs(extracted: ExtractedParagraph[]): ExtractedParagraph[] {
   const result: ExtractedParagraph[] = [];
 
@@ -592,17 +627,12 @@ function splitIntoSubParagraphs(extracted: ExtractedParagraph[]): ExtractedParag
   };
 
   for (const p of extracted) {
-    const text = p.text;
-    QUESTION_SPLIT_REGEX.lastIndex = 0;
-    const splitPoints: number[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = QUESTION_SPLIT_REGEX.exec(text)) !== null) {
-      const upper = m.index + m[0].length;
-      if (upper > 0 && upper < text.length) {
-        splitPoints.push(upper);
-      }
-      if (m[0].length === 0) QUESTION_SPLIT_REGEX.lastIndex++;
+    if (p.optionLabel !== undefined) {
+      result.push(p);
+      continue;
     }
+    const text = p.text;
+    const splitPoints = inlineQuestionStarts(text);
 
     if (splitPoints.length > 0) {
       const chunks: string[] = [];
@@ -778,7 +808,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
   if (!docFile) {
     throw new WordImportError("missingDocumentXML", "Không tìm thấy nội dung chính của file Word.");
   }
-  const docXML = await docFile.async("string");
+  const docXML = gatheringOptions(await docFile.async("string"));
   const relsFile = zip.file("word/_rels/document.xml.rels");
   const relsXML = relsFile ? await relsFile.async("string") : "";
   const relationships = extractRelationships(relsXML);
@@ -823,7 +853,10 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       .map((target) => (target.startsWith("../") ? target.slice(3) : `word/${target}`));
 
   for (const extractedParagraph of subParagraphs) {
-    const text = extractedParagraph.text.trim();
+    const fullText = extractedParagraph.text.trim();
+    // A picture can be anchored in front of "Câu 4." in the same paragraph.
+    const textAfterObjects = fullText.replace(/^(?:\[Công thức\]\s*)+/, "");
+    const text = QUESTION_PREFIX_REGEX.test(textAfterObjects) ? textAfterObjects : fullText;
     const paragraphMedia = mediaPathsFor(extractedParagraph.relationshipIDs);
     if (text === "") {
       if (paragraphMedia.length > 0 && !isPastEnd) {
@@ -836,6 +869,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       continue;
     }
 
+    const { optionLabel } = extractedParagraph;
     const qMatch = text.match(QUESTION_PREFIX_REGEX);
     if (qMatch) {
       const number = parseInt(qMatch[1], 10);
@@ -933,7 +967,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       continue;
     }
 
-    if (currentDraft?.type === "shortAnswer") {
+    if (currentDraft?.type === "shortAnswer" && optionLabel === undefined) {
       const saMatch = text.match(SHORT_ANS_EXPLICIT_REGEX);
       if (saMatch) {
         const cleanAns = saMatch[1].trim().replace(/^[:：.\- \t\n\r]+|[:：.\- \t\n\r]+$/g, "");
@@ -948,7 +982,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       }
     }
 
-    if (currentDraft?.type === "multipleChoice") {
+    if (currentDraft?.type === "multipleChoice" && optionLabel === undefined) {
       const mcKeyMatch = text.match(MC_KEY_REGEX);
       if (mcKeyMatch) {
         currentDraft.answerText = mcKeyMatch[1].toUpperCase();
@@ -956,9 +990,15 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       }
     }
 
-    const mcOptions = extractMultipleChoiceOptions(text, extractedParagraph.markedTexts);
+    const mcOptions =
+      optionLabel === undefined
+        ? extractMultipleChoiceOptions(text, extractedParagraph.markedTexts)
+        : optionLabel === optionLabel.toUpperCase()
+          ? [wholeOption(optionLabel, text, extractedParagraph.markedTexts)]
+          : [];
     const hasMCOptions =
-      mcOptions.length > 0 && (currentDraft?.type !== "shortAnswer" || mcOptions.length >= 3);
+      mcOptions.length > 0 &&
+      (currentDraft?.type !== "shortAnswer" || mcOptions.length >= 3 || optionLabel !== undefined);
     if (hasMCOptions) {
       if (currentDraft === null) {
         const nextNumber = (partQuestionCounts.get(currentPart) ?? 0) + 1;
@@ -1008,11 +1048,14 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     }
 
     const allowDotAssertion = currentPart === "Phần II" || currentDraft?.type === "trueFalse";
-    const tfAssertions = extractTrueFalseAssertions(
-      text,
-      extractedParagraph.markedTexts,
-      allowDotAssertion
-    );
+    const tfAssertions =
+      optionLabel === undefined
+        ? extractTrueFalseAssertions(text, extractedParagraph.markedTexts, allowDotAssertion)
+        : [wholeOption(optionLabel, text, extractedParagraph.markedTexts)].map((option) => ({
+            label: option.label,
+            fullAssertion: option.fullOption,
+            isMarked: option.isMarked,
+          }));
     if (tfAssertions.length > 0) {
       if (currentDraft === null) {
         const nextNumber = (partQuestionCounts.get(currentPart) ?? 0) + 1;
@@ -1076,7 +1119,8 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       const colonIdx = text.indexOf(":");
       if (currentDraft) {
         if (colonIdx >= 0) {
-          currentDraft.answerText = text.slice(colonIdx + 1).trim();
+          // "Hướng dẫn:" on a line of its own does not take back a marked answer.
+          currentDraft.answerText = text.slice(colonIdx + 1).trim() || currentDraft.answerText;
         } else if (CHOSEN_ANSWER_REGEX.test(lowercased)) {
           const ans = text.slice(5).trim();
           currentDraft.answerText = ans.slice(0, 1).toUpperCase();
@@ -1098,6 +1142,13 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     const currentIsComplete =
       currentDraft !== null &&
       (currentDraft.options.length > 0 || currentDraft.assertions.length > 0);
+
+    // A picture below the options is part of the question above it.
+    const isPictureOnly = text.replace(/\[Công thức\]/g, "").trim() === "";
+    if (currentDraft && currentIsComplete && isPictureOnly && !extractedParagraph.hasNumPr) {
+      currentDraft.mediaFileNames.push(...paragraphMedia);
+      continue;
+    }
 
     if (currentIsComplete || (extractedParagraph.hasNumPr && currentDraft !== null)) {
       if (currentDraft) appendDraft(currentDraft);
