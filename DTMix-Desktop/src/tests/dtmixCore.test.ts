@@ -8,7 +8,9 @@ import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import sax from "sax";
 import { makeVariants, partRank } from "../core/mixingEngine";
+import { STANDARD_13PT } from "../core/layoutProfiles";
 import { buildExportPackage, defaultExamInfo } from "../core/mixerExportService";
+import { countExamPages } from "../core/pageCounter";
 import { exportPackageWithReport, exportTemplateDocxWithReport } from "./nodeFileExport";
 import {
   getDraftWarning,
@@ -415,7 +417,7 @@ test("Export pipeline outputs valid template DOCX, XLSX answers, TNMaker PNG QR 
     // Contains variant codes and page break
     assert.ok(docXml.includes("101"));
     assert.ok(docXml.includes("102"));
-    assert.ok(docXml.includes('nextPage'));
+    assert.ok(docXml.includes('w:val="oddPage"'));
     // Answer underline / red formatting was stripped from options
     assert.ok(!docXml.includes('FF0000'));
 
@@ -521,6 +523,208 @@ test("Export finishes when the Word file contains page breaks and soft line brea
   }
 });
 
+test("Combined file puts a blank page only after codes with an odd number of pages", async () => {
+  // Each question takes one line and each of its options another.
+  const exportWithQuestions = async (count: number, withTemplate: boolean) => {
+    const body = [p(r("PHẦN I. Trắc nghiệm"))];
+    for (let i = 1; i <= count; i++) {
+      body.push(p(r(`Câu ${i}: Nội dung câu hỏi số ${i}?`)));
+      for (const label of ["A", "B", "C", "D"]) {
+        body.push(p(r(`${label}. ${"phương án trả lời ".repeat(4)}${label}${i}`, { underline: label === "A" })));
+      }
+    }
+    const source = await buildDocxBufferFromBodyXML(body.join(""));
+    const { drafts } = await parseDocxBuffer(source, "De.docx");
+    assert.equal(drafts.length, count);
+    const variants = makeVariants(drafts, 101, 3, true, { "Phần I": 1 });
+    const { zip } = await buildExportPackage({
+      variants,
+      sourceBytes: withTemplate ? source : null,
+      info: defaultExamInfo(),
+    });
+    const pkg = await JSZip.loadAsync(zip);
+    const open = async (name: string) =>
+      JSZip.loadAsync(await pkg.file(name)!.async("uint8array"));
+    return {
+      combined: await open("Đề gộp tất cả các mã đề.docx"),
+      single: await open("Mã đề 101.docx"),
+    };
+  };
+  const sections = async (docx: JSZip) => {
+    const xml = await docx.file("word/document.xml")!.async("string");
+    assertValidXml(xml);
+    return xml.match(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g) ?? [];
+  };
+  const isBlank = (section: string) => section.includes('<w:type w:val="nextPage"/>');
+
+  for (const withTemplate of [true, false]) {
+    // One page per code: exam, blank, exam, blank, exam.
+    const odd = await exportWithQuestions(3, withTemplate);
+    const oddSections = await sections(odd.combined);
+    assert.deepEqual(oddSections.map(isBlank), [false, true, false, true, false]);
+    for (const section of oddSections) {
+      // Exams restart at page 1 on a front side; blank pages carry on the numbering.
+      assert.equal(section.includes('w:start="1"'), !isBlank(section));
+      assert.equal(section.includes('<w:type w:val="oddPage"/>'), !isBlank(section));
+    }
+    assert.deepEqual((await sections(odd.single)).map(isBlank), [false]);
+
+    // Two pages per code: the next one already starts on a new sheet.
+    const even = await exportWithQuestions(12, withTemplate);
+    assert.deepEqual((await sections(even.combined)).map(isBlank), [false, false, false]);
+
+    if (withTemplate) {
+      // The blank page must not inherit the header or footer of the code before it.
+      const rels = await odd.combined.file("word/_rels/document.xml.rels")!.async("string");
+      const types = await odd.combined.file("[Content_Types].xml")!.async("string");
+      const ids = Array.from(oddSections[1].matchAll(/Reference w:type="\w+" r:id="(\w+)"/g), (m) => m[1]);
+      assert.equal(ids.length, 6);
+      for (const id of new Set(ids)) {
+        const target = rels.match(new RegExp(`Id="${id}"[^>]*Target="([^"]+)"`))![1];
+        assert.ok(types.includes(`PartName="/word/${target}"`));
+        const part = await odd.combined.file(`word/${target}`)!.async("string");
+        assertValidXml(part);
+        assert.equal(visibleText(part).trim(), "");
+      }
+    }
+  }
+});
+
+/** Exports one code from the given body and returns the visible text of its blocks. */
+async function exportedLines(bodyXML: string, options: { withTemplate?: boolean } = {}) {
+  const source = await buildDocxBufferFromBodyXML(bodyXML);
+  const { drafts, info: parsed } = await parseDocxBuffer(source, "De.docx");
+  const info = { ...defaultExamInfo(), subject: parsed.subject, grade: parsed.grade };
+  const { zip, summary } = await buildExportPackage({
+    variants: makeVariants(drafts, 101, 4, true, { "Phần I": 3, "Phần III": 1 }),
+    sourceBytes: options.withTemplate === false ? null : source,
+    info,
+  });
+  const pkg = await JSZip.loadAsync(zip);
+  const codes: string[][] = [];
+  for (const code of [101, 102, 103, 104]) {
+    const docx = await JSZip.loadAsync(await pkg.file(`Mã đề ${code}.docx`)!.async("uint8array"));
+    const xml = await docx.file("word/document.xml")!.async("string");
+    assertValidXml(xml);
+    const body = xml.slice(xml.indexOf("<w:body>") + 8, xml.lastIndexOf("<w:sectPr"));
+    codes.push(topLevelXMLBlocks(body).map((b) => visibleText(b).trim()).filter(Boolean));
+  }
+  return { drafts, codes, summary };
+}
+
+/** Enough of an exam header for the export to keep it instead of adding its own. */
+const examHeader = [
+  p(r("NĂM HỌC 2026 - 2027")),
+  p(r("Họ và tên: ................ SBD: ........")),
+  p(r("Mã đề 101")),
+].join("");
+
+const threeChoiceQuestions = [1, 2, 3].flatMap((i) => [
+  p(r(`Câu ${i}: Câu hỏi số ${i}?`)),
+  p(r(`A. a${i}`, { underline: true })),
+  p(r(`B. b${i}`)),
+  p(r(`C. c${i}`)),
+  p(r(`D. d${i}`)),
+]);
+
+test("The source's end marker is neither a question nor shuffled with the last one", async () => {
+  const notes = ["Thí sinh không được sử dụng tài liệu.", "Cán bộ coi thi không giải thích gì thêm."];
+  const shortAnswers = [
+    p(r("PHẦN III. Trả lời ngắn")),
+    ...[1, 2, 3].flatMap((i) => [p(r(`Câu ${i}: Tính giá trị ${i}?`)), p(r(`Đáp án: ${i}5`))]),
+  ];
+  for (const marker of ["- HẾT -", "------ Hết ------", "HẾT", "…… HẾT ĐỀ THI ……", "HẾT./."]) {
+    for (const extra of [[], shortAnswers]) {
+      const { drafts, codes } = await exportedLines(
+        [
+          p(r("PHẦN I. Trắc nghiệm")),
+          ...threeChoiceQuestions,
+          ...extra,
+          p(r(marker)),
+          ...notes.map((n) => p(r(n))),
+          p(r("ĐÁP ÁN: 1A 2A 3A")),
+        ].join("")
+      );
+      assert.equal(drafts.length, extra.length > 0 ? 6 : 3);
+      assert.ok(drafts.every((d) => !/hết|thí sinh|cán bộ/i.test(d.stem)));
+      for (const lines of codes) {
+        // One marker, then the notes; the answer key below it is not printed.
+        assert.deepEqual(lines.slice(-3), ["- HẾT -", ...notes]);
+        assert.equal(lines.filter((l) => /hết/i.test(l)).length, 1);
+        assert.ok(!lines.some((l) => l.includes("1A 2A")));
+      }
+    }
+  }
+
+  // Questions after a marker in the middle of the file are kept.
+  const { drafts, codes } = await exportedLines(
+    [p(r("PHẦN I. Trắc nghiệm")), ...threeChoiceQuestions, p(r("- HẾT -")), ...shortAnswers].join("")
+  );
+  assert.equal(drafts.length, 6);
+  assert.equal(codes[0].filter((l) => l === "- HẾT -").length, 1);
+  assert.equal(codes[0][codes[0].length - 1], "- HẾT -");
+});
+
+test("The subject is printed in capitals, as VẬT LÝ, however the line is split into runs", async () => {
+  const headers: Array<[string, string]> = [
+    [p(r("MÔN: Vật lí")), "MÔN: VẬT LÝ"],
+    [p(r("MÔN: ") + r("Vật ") + r("lí 12")), "MÔN: VẬT LÝ 12"],
+    [p(r("Môn thi: Vật lý   Thời gian: 90 PHÚT")), "MÔN: VẬT LÝ   Thời gian: 45 phút"],
+    [p(r("Môn: ") + r("Vật lí") + r(" - Thời gian làm bài: 90 phút")), "MÔN: VẬT LÝ - Thời gian làm bài: 45 phút"],
+    [p(r("Môn Vật lí 12")), "MÔN: VẬT LÝ 12"],
+    [p(r("Môn: Hóa học")), "MÔN: HÓA HỌC"],
+  ];
+  for (const [header, expected] of headers) {
+    const body = [header, p(r("PHẦN I. Trắc nghiệm")), ...threeChoiceQuestions].join("");
+    const { codes } = await exportedLines(examHeader + body);
+    assert.equal(codes[0][3].replace(/\s+/g, " "), expected.replace(/\s+/g, " "));
+    const plain = await exportedLines(body, { withTemplate: false });
+    const subject = expected.match(/MÔN: ([^\d-]+?)(?=\s+(?:12|-|Thời)|$)/)![1];
+    assert.ok(plain.codes[0].some((l) => l.startsWith(`Môn: ${subject}`)));
+  }
+});
+
+test("(Đề thi có N trang) states the pages the exam really takes", async () => {
+  const header = examHeader + p(r("(Đề thi có 4 trang)"));
+  const oneOption = (i: number) =>
+    ["A", "B", "C", "D"].map((l) => p(r(`${l}. ${"phương án trả lời ".repeat(4)}${l}${i}`))).join("");
+  for (const [questions, pages] of [[3, 1], [12, 2]]) {
+    const body = Array.from({ length: questions }, (_, i) => p(r(`Câu ${i + 1}: Hỏi?`)) + oneOption(i));
+    const { codes, summary } = await exportedLines(header + p(r("PHẦN I. Trắc nghiệm")) + body.join(""));
+    for (const lines of codes) assert.ok(lines.includes(`(Đề thi có ${pages} trang)`));
+    assert.deepEqual(summary.variantEstimatedPages.map((v) => v.pages), [pages, pages, pages, pages]);
+  }
+});
+
+test("countExamPages follows Word's line breaking, spacing and pagination rules", () => {
+  const a4 = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="964" w:right="1020" w:bottom="964" w:left="1020" w:gutter="0"/></w:sectPr>';
+  const count = (xml: string) => countExamPages(xml, a4, STANDARD_13PT);
+  const para = (text: string, pPr = "") =>
+    `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:rPr><w:sz w:val="26"/></w:rPr><w:t>${text}</w:t></w:r></w:p>`;
+  // 745.5pt of page height holds 49 lines of 14.95pt.
+  assert.equal(count(para("Một dòng").repeat(49)), 1);
+  assert.equal(count(para("Một dòng").repeat(50)), 2);
+  // Space after and space before overlap instead of adding up: 14.95 + 10 per paragraph.
+  const spaced = para("Một dòng", '<w:spacing w:before="200" w:after="200"/>');
+  assert.equal(count(spaced.repeat(29)), 1);
+  assert.equal(count(spaced.repeat(30)), 2);
+  // A heading kept with the next paragraph does not stay behind at the page end.
+  const heading = para("PHẦN II", "<w:keepNext/>");
+  assert.equal(count(para("Một dòng").repeat(97) + heading), 2);
+  assert.equal(count(para("Một dòng").repeat(97) + heading + para("Một dòng")), 3);
+  // Explicit page breaks and inline pictures count too.
+  assert.equal(count(`${para("Một")}<w:p><w:r><w:br w:type="page"/></w:r></w:p>${para("Hai")}`), 2);
+  const picture = '<w:p><w:r><w:drawing><wp:inline><wp:extent cx="3810000" cy="5080000"/></wp:inline></w:drawing></w:r></w:p>';
+  assert.equal(count(picture), 1);
+  assert.equal(count(picture.repeat(2)), 2);
+  // Text flows beside a wrapped picture, and through both columns before the next page.
+  const wrapped = picture.replace("<wp:inline>", "<wp:anchor>").replace("</wp:inline>", "<wp:wrapSquare/></wp:anchor>");
+  assert.equal(count(wrapped + para("Một dòng").repeat(45)), 1);
+  const twoColumns = a4.replace("</w:sectPr>", '<w:cols w:num="2" w:space="400"/></w:sectPr>');
+  assert.equal(countExamPages(para("Một dòng").repeat(98), twoColumns, STANDARD_13PT), 1);
+  assert.equal(countExamPages(para("Một dòng").repeat(99), twoColumns, STANDARD_13PT), 2);
+});
+
 test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚT table cells", async () => {
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dtmix-fit-"));
   try {
@@ -562,7 +766,7 @@ test("Export enforces 4-page A4 13pt->12pt stepdown and isolates Môn thi / PHÚ
     const docXml = await outZip.file("word/document.xml")!.async("string");
     assertValidXml(docXml);
     // Isolated metadata cells stay separate and format cleanly ("MÔN: ..." + "60 phút")
-    assert.ok(docXml.includes("MÔN: Vật lí"));
+    assert.ok(docXml.includes("MÔN: VẬT LÝ"));
     assert.ok(docXml.includes("60 phút"));
     assert.ok(docXml.includes("Bài toán thực tế tham khảo"));
   } finally {

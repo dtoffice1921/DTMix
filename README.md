@@ -29,7 +29,7 @@ Từ bản chạy trên **Tauri**, bộ cài nhỏ hơn nhiều so với các b�
    - Đáp án đúng được đánh dấu bằng **gạch chân** hoặc **tô màu đỏ** trong file Word gốc; có thể chỉnh sửa trực tiếp hoặc tách câu bị dính ngay trên giao diện.
 3. **Thiết lập mã đề**: Chọn mã bắt đầu, số mã đề, quy tắc trộn từng phần (`0`: giữ nguyên, `1`: chỉ xáo câu hỏi, `2`: chỉ xáo đáp án, `3`: xáo cả câu & đáp án) và chế độ tự động dàn gọn **≤ 4 trang A4** (`13pt → 12pt`).
 4. **Xuất gói đề thi (`_TNMaker.zip`)**:
-   - `Đề gộp tất cả các mã đề.docx`
+   - `Đề gộp tất cả các mã đề.docx` *(mã đề có số trang lẻ được chèn thêm 1 trang trống phía sau, để khi in 2 mặt mã sau không nằm ở mặt lưng của mã trước)*
    - Từng file `Mã đề XXXX.docx` riêng lẻ
    - `Đáp án.xlsx`
    - `QRCode_TNMaker.png` để quét chấm bài qua TNMaker

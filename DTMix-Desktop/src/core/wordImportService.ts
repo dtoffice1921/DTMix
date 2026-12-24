@@ -54,7 +54,7 @@ const SHORT_ANS_UPPER_PREFIX_REGEX = /^([A-Z])\.\s*(.*)$/;
 const FILENAME_GRADE_REGEX = /(?:K|Lớp\s*)(9|10|11|12)\b/i;
 const ACADEMIC_YEAR_REGEX = /NĂM\s*HỌC\s*[:：]?\s*([0-9]{4}\s*[-–]\s*[0-9]{4})/i;
 const DURATION_REGEX = /THỜI\s*GIAN\s*(?:LÀM\s*BÀI)?\s*[:：]?\s*(\d+)/i;
-const SUBJECT_REGEX = /MÔN(?:\s*HỌC)?\s*[:：]?\s*([^\n]+?)(?=\s+THỜI\s*GIAN|$)/i;
+const SUBJECT_REGEX = /MÔN(?:\s*(?:HỌC|THI))?\s*[:：]?\s*([^\n]+?)(?=\s+THỜI\s*GIAN|$)/i;
 const GRADE_REGEX = /(?:LỚP\s*)?(9|10|11|12)\b/;
 const QUESTION_SPLIT_REGEX = /(?:^|[\n\r]|(?<=[.?!:;])\s+)(?=(?:Câu|Question|Bài)\s+\d+\s*[:：.])/gu;
 const MC_START_REGEX = /^[A-D]\s*[:.]/;
@@ -101,6 +101,18 @@ export function detectPart(text: string): { name: string; isEssay: boolean } | n
     return { name: "Phần IV", isEssay: true };
   }
   return null;
+}
+
+/** The line that closes an exam: "- HẾT -", "------ Hết ------", "HẾT./."... */
+export function isEndMarker(text: string): boolean {
+  return /^[^a-z0-9]*het(?:\s+de(?:\s+thi)?)?[^a-z0-9]*$/.test(foldVietnamese(text));
+}
+
+/** Notes to candidates printed below the end marker, as opposed to an answer key. */
+export function isClosingNote(text: string): boolean {
+  return /khong (?:duoc )?(?:su dung|mang|giai thich)|duoc su dung|(?:can bo|giao vien) coi|giam thi|ho (?:va )?ten|chu k[yi]|so bao danh/.test(
+    foldVietnamese(text)
+  );
 }
 
 export function isPartInstruction(text: string, hasActiveQuestion = false): boolean {
@@ -738,9 +750,10 @@ function extractExamInfo(paragraphs: string[]): ImportedExamInfo {
   if (!info.subject) {
     const line = headerLines.find((l) => l.toUpperCase().includes("MÔN"));
     if (line) {
-      info.subject = line.replace(/^MÔN(?: HỌC)?\s*[:：]?\s*/i, "");
+      info.subject = line.replace(/^MÔN(?: HỌC| THI)?\s*[:：]?\s*/i, "");
     }
   }
+  info.subject = info.subject.replace(/[\s\-–—,;]+$/, "");
   const gradeInSubject = info.subject.match(GRADE_REGEX);
   if (gradeInSubject) info.grade = gradeInSubject[1];
   if (!info.grade) {
@@ -778,6 +791,8 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
   let currentPartIsEssay = false;
   let currentDraft: ImportedQuestionDraft | null = null;
   let pendingMedia: string[] = [];
+  // What follows the end marker belongs to no question, unless a new one starts.
+  let isPastEnd = false;
 
   const appendDraft = (draftToAppend: ImportedQuestionDraft) => {
     const updated: ImportedQuestionDraft = {
@@ -799,7 +814,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     const text = extractedParagraph.text.trim();
     const paragraphMedia = mediaPathsFor(extractedParagraph.relationshipIDs);
     if (text === "") {
-      if (paragraphMedia.length > 0) {
+      if (paragraphMedia.length > 0 && !isPastEnd) {
         if (currentDraft) {
           currentDraft.mediaFileNames.push(...paragraphMedia);
         } else {
@@ -813,6 +828,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
     if (qMatch) {
       const number = parseInt(qMatch[1], 10);
       if (!Number.isNaN(number)) {
+        isPastEnd = false;
         if (currentDraft) appendDraft(currentDraft);
         const orderInPart = sourcePartCounts.get(currentPart) ?? 0;
         const type: QuestionType = currentPartIsEssay
@@ -840,6 +856,7 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
 
     const detected = detectPart(text);
     if (detected) {
+      isPastEnd = false;
       if (currentDraft) {
         appendDraft(currentDraft);
         currentDraft = null;
@@ -848,6 +865,13 @@ export async function parseDocxBuffer(buffer: Uint8Array | ArrayBuffer, fileName
       currentPartIsEssay = detected.isEssay;
       continue;
     }
+
+    if (isEndMarker(text)) {
+      isPastEnd = true;
+      if (currentDraft) appendDraft(currentDraft);
+      currentDraft = null;
+    }
+    if (isPastEnd) continue;
 
     if (isPartInstruction(text, currentDraft !== null)) {
       if (isEssayInstruction(text) && currentDraft === null) {

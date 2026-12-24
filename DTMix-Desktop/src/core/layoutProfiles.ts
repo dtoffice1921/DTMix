@@ -162,21 +162,6 @@ export function rightTextMargin(section: string): number {
   return Math.max(1000, width - left - right - gutter);
 }
 
-export function reportedExamPageCount(
-  templatePages: number,
-  estimatedPages: number,
-  profile: DocxLayoutProfile,
-  fitMode: DocxPageFitMode
-): number {
-  if (fitMode === "preserveTemplate") {
-    return Math.max(1, templatePages);
-  }
-  if (profile.fontSizePt === 13 && !profile.overrideMargins && templatePages <= 4 && estimatedPages <= templatePages) {
-    return Math.max(1, templatePages);
-  }
-  return Math.max(1, estimatedPages);
-}
-
 export function optionColumnLimits(
   printableWidth: number,
   fontSizePt: number
@@ -195,12 +180,12 @@ export function adjustedSectionProperties(
     footerID: string;
     headerID?: string | null;
     startsAtOne: boolean;
-    nextPage?: boolean;
+    breakType?: "nextPage" | "oddPage" | null;
     profile: DocxLayoutProfile;
     fitMode: DocxPageFitMode;
   }
 ): string {
-  const { footerID, headerID = null, startsAtOne, nextPage = false, profile, fitMode } = opts;
+  const { footerID, headerID = null, startsAtOne, breakType = null, profile, fitMode } = opts;
 
   let sectPrAttrs = "";
   const sectOpenMatch = original.match(/<w:sectPr\b([^>]*)>/);
@@ -223,8 +208,8 @@ export function adjustedSectionProperties(
   }
 
   let typeTag = "";
-  if (nextPage) {
-    typeTag = '<w:type w:val="nextPage"/>';
+  if (breakType) {
+    typeTag = `<w:type w:val="${breakType}"/>`;
   } else {
     const typeMatch = original.match(/<w:type\b[^>]*\/>/);
     if (typeMatch) typeTag = typeMatch[0];
@@ -294,6 +279,19 @@ export function adjustedSectionProperties(
   return `${sectOpen}${elements.join("")}</w:sectPr>`;
 }
 
+/**
+ * The paragraph that carries a section's properties. It is kept 1pt high so
+ * that it does not spill onto a page of its own when the exam fills its last one.
+ */
+export function sectionEndParagraph(sectPr: string): string {
+  return `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>${sectPr}</w:pPr></w:p>`;
+}
+
+/**
+ * Closes one exam of the combined file. Exams start on an odd page, so that in
+ * two-sided printing a code never begins on the back of the previous one, even
+ * when Word paginates differently from countExamPages.
+ */
 export function sectionBreak(
   original: string,
   footerID: string,
@@ -305,11 +303,26 @@ export function sectionBreak(
     footerID,
     headerID,
     startsAtOne: true,
-    nextPage: true,
+    breakType: "oddPage",
     profile,
     fitMode,
   });
-  return `<w:p><w:pPr>${properties}</w:pPr></w:p>`;
+  return sectionEndParagraph(properties);
+}
+
+/**
+ * A section holding one empty page, placed after an exam with an odd number of
+ * pages. Being a section of its own keeps it out of the exam's "Trang X/Y", and
+ * it continues the page numbering so the next exam still falls on an odd page.
+ * `blankRefs` are references to an empty header and footer: without them the
+ * page would inherit those of the exam before it.
+ */
+export function blankPageSection(examSection: string, blankRefs = ""): string {
+  const pgSz = examSection.match(/<w:pgSz\b[^>]*\/>/)?.[0] ?? "";
+  const pgMar = examSection.match(/<w:pgMar\b[^>]*\/>/)?.[0] ?? "";
+  return sectionEndParagraph(
+    `<w:sectPr>${blankRefs}<w:type w:val="nextPage"/>${pgSz}${pgMar}</w:sectPr>`
+  );
 }
 
 const EXTENT_CY_REGEX = /<wp:extent\b[^>]*\bcy="(\d+)"/g;
@@ -319,7 +332,7 @@ const TC_BLOCK_REGEX = /<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g;
 const P_BLOCK_REGEX = /<w:p\b[^>]*>[\s\S]*?<\/w:p>|<w:p\b[^>]*\/>/g;
 const XML_TOKEN_SIMPLE_REGEX = /<\/?([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^<>]*?)?\/?>/g;
 
-function extractRawTopLevelBlocks(xml: string): string[] {
+export function extractRawTopLevelBlocks(xml: string): string[] {
   XML_TOKEN_SIMPLE_REGEX.lastIndex = 0;
   const stack: string[] = [];
   let blockStart: number | null = null;

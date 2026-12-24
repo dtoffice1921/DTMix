@@ -6,14 +6,16 @@ import {
   PRESERVE_TEMPLATE_PROFILE,
   STANDARD_13PT,
   adjustedSectionProperties,
+  blankPageSection,
   defaultA4SectionXML,
   estimateA4PageCount,
   optionColumnLimits,
-  reportedExamPageCount,
   rightTextMargin,
   sectionBreak,
+  sectionEndParagraph,
   stringAttribute,
 } from "./layoutProfiles";
+import { countExamPages } from "./pageCounter";
 import {
   DocxExportLayoutSummary,
   DocxLayoutProfile,
@@ -25,6 +27,8 @@ import {
   extractMultipleChoiceOptions,
   extractTrueFalseAssertions,
   foldVietnamese,
+  isClosingNote,
+  isEndMarker,
   isEssayInstruction,
   isPrecededByDegreeOrUnit,
 } from "./wordImportService";
@@ -76,6 +80,8 @@ export interface TemplatePart {
 export interface TemplateBody {
   leadingBlocks: string[];
   parts: TemplatePart[];
+  /** Notes to candidates that follow the end marker. */
+  closingNotes: string[];
 }
 
 interface OptionSegment {
@@ -96,9 +102,6 @@ const DURATION_VALUE_REGEX = /(Thời\s*gian\s*(?:làm\s*bài)?\s*:\s*)\d+/i;
 const FOOTER_REL_TAG_REGEX = /<Relationship\b(?=[^>]*Type="[^"]*\/footer")[^>]*\/>/gs;
 const FOOTER_DEFAULT_REF_REGEX = /<w:footerReference\b[^>]*w:type="default"[^>]*r:id="([^"]+)"/;
 const MAX_REL_ID_REGEX = /\bId="rId(\d+)"/g;
-const APP_PAGES_REGEX = /<Pages>(\d+)<\/Pages>/;
-const FLD_SIMPLE_PAGES_REGEX =
-  /<w:fldSimple\b[^>]*w:instr="[^"]*(?:SECTIONPAGES|NUMPAGES)[^"]*"[^>]*>[\s\S]*?<w:t[^>]*>(\d+)<\/w:t>/;
 const FLD_SIMPLE_SECTION_REPLACE_REGEX =
   /(<w:fldSimple\b[^>]*w:instr="SECTIONPAGES"[^>]*>[\s\S]*?<w:t[^>]*>)([\s\S]*?)(<\/w:t>[\s\S]*?<\/w:fldSimple>)/g;
 const RIGHT_TAB_REGEX = /<w:tab\b(?=[^>]*w:val="right")[^>]*\/>/g;
@@ -110,6 +113,8 @@ const TR_BLOCK_REGEX = /<w:tr\b[\s\S]*?<\/w:tr>/g;
 const TC_BLOCK_REGEX = /<w:tc\b[\s\S]*?<\/w:tc>/g;
 const T_TAG_FULL_REGEX = /<w:t\b[^>]*>[\s\S]*?<\/w:t>/g;
 const DOTS_SHORT_REGEX = /\.{3,}/g;
+/** Stands in "(Đề thi có N trang)" until the exam is laid out and its pages are counted. */
+const PENDING_PAGE_COUNT = 4;
 const UPDATE_FIELDS_TAG_REGEX = /<w:updateFields\b[^>]*\/>/g;
 const SPLIT_LABEL_MC_REGEX = /(?:^|[\s\t\n]+|(?<=[;)\],])|(?<=\p{Ll}\.))([B-D]\s*[:.])/gu;
 const SPLIT_LABEL_TF_REGEX = /(?:^|[\s\t\n]+|(?<=[;)\],])|(?<=\p{Ll}\.))([b-d]\s*[:\)\.])/gu;
@@ -125,7 +130,6 @@ const ANSWER_KEY_PREFIX_REGEX =
   /^(?:[A-D]\s*[:.]|(?:Đáp\s*án(?:\s*đúng)?|ĐÁP\s*ÁN(?:\s*ĐÚNG)?|DAP\s*AN(?:\s*DUNG)?|Đ\/?A|DA|Key|KEY|KQ|Kết\s*quả|KẾT\s*QUẢ|Trả\s*lời|TRẢ\s*LỜI)\s*[:：.-]?)/i;
 const ANSWER_KEY_NUMBER_REGEX = /^-?\d+(?:[,.]\d+)?(?:\s*[a-zA-Z%°/]+)?$/;
 const STYLE_WIDTH_PT_REGEX = /width:([0-9.]+)pt/g;
-const DE_THI_PAGES_SIMPLE_REGEX = /\(Đề thi có\s*(\d+)\s*trang\)/i;
 
 function isPureBlankParagraph(block: string): boolean {
   if (!block.startsWith("<w:p") || block.startsWith("<w:pPr")) return false;
@@ -193,10 +197,11 @@ function cleanPartLeadingBlocks(
 }
 
 export function parseTemplateBody(body: string): TemplateBody {
-  const result: TemplateBody = { leadingBlocks: [], parts: [] };
+  const result: TemplateBody = { leadingBlocks: [], parts: [], closingNotes: [] };
   let currentPart: TemplatePart | null = null;
   let currentQuestion: TemplateQuestion | null = null;
   let currentQuestionHasOptions = false;
+  let isPastEnd = false;
 
   const isBlankSpacer = (blk: string) => isPureBlankParagraph(blk);
 
@@ -236,6 +241,7 @@ export function parseTemplateBody(body: string): TemplateBody {
   for (const block of topLevelXMLBlocks(body)) {
     const text = visibleText(block).trim();
     if (text === "") {
+      if (isPastEnd) continue;
       if (currentQuestion) currentQuestion.blocks.push(block);
       else if (currentPart) currentPart.leadingBlocks.push(block);
       else result.leadingBlocks.push(block);
@@ -245,6 +251,7 @@ export function parseTemplateBody(body: string): TemplateBody {
     const hasNumPr = block.includes("<w:numPr>") || block.includes("<w:numPr ");
     const explicitNumber = detectedQuestionNumber(text);
     if (explicitNumber !== null) {
+      isPastEnd = false;
       if (!currentPart) currentPart = { name: "Phần I", leadingBlocks: [], questions: [] };
       finishQuestion();
       currentQuestion = { sourceNumber: explicitNumber, blocks: [block] };
@@ -254,8 +261,21 @@ export function parseTemplateBody(body: string): TemplateBody {
 
     const partName = detectPart(text)?.name ?? null;
     if (partName) {
+      isPastEnd = false;
       finishPart();
       currentPart = { name: partName, leadingBlocks: [block], questions: [] };
+      continue;
+    }
+
+    // Kept apart from the last question, which is shuffled; each code gets its
+    // own end marker. An answer key below the marker is not printed.
+    if (isEndMarker(text)) {
+      isPastEnd = true;
+      finishQuestion();
+      continue;
+    }
+    if (isPastEnd) {
+      if (isClosingNote(text) && !block.startsWith("<w:tbl")) result.closingNotes.push(block);
       continue;
     }
 
@@ -407,10 +427,64 @@ function resizeStudentInfoTable(xml: string): string {
   return result;
 }
 
+/** The subject as printed on exams, in capitals: "Vật lí" becomes "VẬT LÝ". */
+function printedSubject(subject: string): string {
+  return subject.normalize("NFC").trim().toLocaleUpperCase("vi").replace(/VẬT\s+LÍ/g, "VẬT LÝ");
+}
+
+function printedSubjectWithGrade(info: ExamExportInfo): string {
+  const subject = printedSubject(info.subject || "Vật lí");
+  const escapedGrade = info.grade.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hasGrade = info.grade === "" || new RegExp(`\\b${escapedGrade}\\s*$`, "i").test(subject);
+  return hasGrade ? subject : `${subject} ${info.grade}`;
+}
+
+/**
+ * Rewrites the "Môn: ..." lines of the header. Word often splits such a line
+ * into several runs, so it is matched as a whole: the first run takes the new
+ * text, and the others keep only what comes after the subject (the duration).
+ */
+function replacingSubject(header: string, info: ExamExportInfo): string {
+  if (!info.subject) return header;
+  type TextRun = { start: number; end: number; text: string };
+  const lines: TextRun[][] = [];
+  let previousEnd = 0;
+  for (const m of header.matchAll(T_TAG_ATTRS_CAPTURE_REGEX)) {
+    const start = (m.index ?? 0) + `<w:t${m[1]}>`.length;
+    const between = header.slice(previousEnd, start);
+    if (lines.length === 0 || /<w:(?:br|tab)\b|<\/w:p>/.test(between)) lines.push([]);
+    lines[lines.length - 1].push({ start, end: start + m[2].length, text: unescapeXml(m[2]) });
+    previousEnd = start + m[2].length;
+  }
+
+  const subject = foldVietnamese(info.subject).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const label = new RegExp(`^mon(?:\\s*(?:hoc|thi))?(?:\\s*:|\\s+${subject}(?![a-z]))`);
+  let result = header;
+  for (const line of lines.reverse()) {
+    const text = line.map((run) => run.text).join("");
+    if (!label.test(foldVietnamese(text).trim())) continue;
+    const durationAt = text.search(/[\s\-–—,;]*Thời\s*gian/i);
+    const subjectEnd = durationAt === -1 ? text.length : durationAt;
+    let runEnd = text.length;
+    for (let i = line.length - 1; i >= 0; i--) {
+      const run = line[i];
+      const runStart = runEnd - run.text.length;
+      let kept = text.slice(Math.max(runStart, subjectEnd), runEnd);
+      if (info.durationMinutes) {
+        kept = replacingDuration(kept, info.durationMinutes).replace(/PHÚT|Phút/g, "phút");
+      }
+      if (i === 0) kept = `MÔN: ${printedSubjectWithGrade(info)}${kept}`;
+      result = result.slice(0, run.start) + escapeXml(kept) + result.slice(run.end);
+      runEnd = runStart;
+    }
+  }
+  return result;
+}
+
 function replacingHeaderFields(xml: string, info: ExamExportInfo, code: number): string {
   const phan1Idx = xml.search(/PHẦN I/i);
   const cutoff = phan1Idx !== -1 ? phan1Idx : Math.min(16000, xml.length);
-  const headerSlice = xml.slice(0, cutoff);
+  const headerSlice = replacingSubject(xml.slice(0, cutoff), info);
   const tailSlice = xml.slice(cutoff);
 
   const matches = Array.from(headerSlice.matchAll(T_TAG_ATTRS_CAPTURE_REGEX)).reverse();
@@ -432,12 +506,6 @@ function replacingHeaderFields(xml: string, info: ExamExportInfo, code: number):
       replacement = info.group;
     } else if (normalized.startsWith("nam hoc") && info.academicYear) {
       replacement = `NĂM HỌC ${info.academicYear}`;
-    } else if (/^mon(?:\s*(?:hoc|thi))?\s*:/.test(normalized) && info.subject) {
-      const escapedGrade = info.grade.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const subjectHasGrade =
-        info.grade !== "" && new RegExp(`\\b${escapedGrade}\\s*$`, "i").test(info.subject);
-      const grade = info.grade === "" || subjectHasGrade ? "" : ` ${info.grade}`;
-      replacement = `MÔN: ${info.subject}${grade}`;
     } else if (/^thoi gian(?:\s+lam bai)?\s*:/.test(normalized) && info.durationMinutes) {
       replacement = replacingDuration(decoded, info.durationMinutes)
         .replace(/PHÚT/g, "phút")
@@ -469,18 +537,12 @@ function examHeaderXML(
   const group = info.group || "TỔ LÝ - TIN";
   const title = info.title || "ĐỀ KIỂM TRA THƯỜNG XUYÊN LẦN 1";
   const academicYear = info.academicYear || "2026 - 2027";
-  const subject = info.subject || "VẬT LÍ";
-  const escapedGrade = info.grade.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const grade =
-    info.grade === "" || new RegExp(`\\b${escapedGrade}\\s*$`, "i").test(subject)
-      ? ""
-      : ` ${info.grade}`;
   const duration = info.durationMinutes || "45";
   const borders =
     '<w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/>';
   const pageCountRun = `<w:r><w:rPr><w:i/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>(Đề thi có ${pageCount} trang)</w:t></w:r>`;
   const headerCellLeft = `<w:tc><w:tcPr><w:tcW w:w="4933" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>${escapeXml(school)}</w:t><w:br/></w:r><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:b/><w:sz w:val="${halfPts}"/></w:rPr><w:t>${escapeXml(group)}</w:t><w:br/><w:br/></w:r><w:r><w:t>--------------------</w:t><w:br/></w:r>${pageCountRun}</w:p></w:tc>`;
-  const headerCellRight = `<w:tc><w:tcPr><w:tcW w:w="4933" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>${escapeXml(title)}</w:t><w:br/></w:r><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>NĂM HỌC ${escapeXml(academicYear)}</w:t><w:br/></w:r><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>MÔN: ${escapeXml(subject + grade)}</w:t><w:br/></w:r><w:r><w:rPr><w:i/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>Thời gian làm bài: ${escapeXml(duration)} phút</w:t></w:r></w:p></w:tc>`;
+  const headerCellRight = `<w:tc><w:tcPr><w:tcW w:w="4933" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>${escapeXml(title)}</w:t><w:br/></w:r><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>NĂM HỌC ${escapeXml(academicYear)}</w:t><w:br/></w:r><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>MÔN: ${escapeXml(printedSubjectWithGrade(info))}</w:t><w:br/></w:r><w:r><w:rPr><w:i/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>Thời gian làm bài: ${escapeXml(duration)} phút</w:t></w:r></w:p></w:tc>`;
   const headerTable = `<w:tbl><w:tblPr><w:tblStyle w:val="TDTN_Table"/><w:tblW w:type="auto" w:w="0"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4933"/><w:gridCol w:w="4933"/></w:tblGrid><w:tr>${headerCellLeft}${headerCellRight}</w:tr></w:tbl><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p>`;
   const studentTable = `<w:tbl><w:tblPr><w:tblStyle w:val="TDTN_Table"/><w:tblW w:type="auto" w:w="0"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="5920"/><w:gridCol w:w="1973"/><w:gridCol w:w="1973"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5920" w:type="dxa"/><w:tcBorders><w:bottom w:sz="8" w:val="single" w:color="000000"/></w:tcBorders></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>Họ và tên: ..............................................................</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1973" w:type="dxa"/><w:tcBorders><w:bottom w:sz="8" w:val="single" w:color="000000"/></w:tcBorders></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>SBD: ................</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1973" w:type="dxa"/><w:tcBorders><w:bottom w:sz="8" w:val="single" w:color="000000"/></w:tcBorders></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="${halfPts}"/></w:rPr><w:t>Mã đề ${code}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p>`;
   return headerTable + studentTable;
@@ -1234,7 +1296,6 @@ export function renderTemplateBody(
   variant: MixedVariant | null,
   info: ExamExportInfo,
   code: number,
-  pageCount = 4,
   profile: DocxLayoutProfile = PRESERVE_TEMPLATE_PROFILE,
   sectionXML: string | null = null,
   preparsedTemplate: TemplateBody | null = null
@@ -1254,10 +1315,10 @@ export function renderTemplateBody(
               replacingHeaderFields(rawXml, info, code),
               info,
               code,
-              pageCount,
+              PENDING_PAGE_COUNT,
               halfPts
             ),
-            pageCount,
+            PENDING_PAGE_COUNT,
             false,
             stripManualBreaks
           ),
@@ -1360,7 +1421,11 @@ export function renderTemplateBody(
   });
 
   const xml = removingTrailingPageBreakParagraphs(chunks.join(""));
-  return finalize(xml);
+  const closingNotes = normalizeTypography(
+    cleanExamFormatting(template.closingNotes.join(""), PENDING_PAGE_COUNT, false, stripManualBreaks),
+    profile
+  );
+  return finalize(xml) + closingNotes;
 }
 
 function footerRelationships(relationships: string): Array<{ id: string; target: string }> {
@@ -1504,12 +1569,11 @@ function selectUniformTemplateProfile(opts: {
   codes: number[];
   info: ExamExportInfo;
   originalSection: string;
-  templatePages: number;
 }): {
   profile: DocxLayoutProfile;
   renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>;
 } {
-  const { body, parsedTemplate, variants, codes, info, originalSection, templatePages } = opts;
+  const { body, parsedTemplate, variants, codes, info, originalSection } = opts;
   const candidates =
     info.pageFitMode === "preserveTemplate" ? [PRESERVE_TEMPLATE_PROFILE] : A4_FOUR_PAGE_CANDIDATES;
 
@@ -1525,7 +1589,6 @@ function selectUniformTemplateProfile(opts: {
       footerID: "rId0",
       headerID: null,
       startsAtOne: true,
-      nextPage: false,
       profile: candidate,
       fitMode: info.pageFitMode,
     });
@@ -1538,7 +1601,6 @@ function selectUniformTemplateProfile(opts: {
         variant,
         info,
         code,
-        templatePages,
         candidate,
         sectionForCandidate,
         parsedTemplate
@@ -1556,30 +1618,10 @@ function selectUniformTemplateProfile(opts: {
   return fallbackRendered ?? { profile: COMPACT_12PT, renderedBodies: [] };
 }
 
-function detectDocumentPageCount(
-  appXML: string | null,
-  documentXML: string,
-  footerXML: string
-): number {
-  if (appXML) {
-    const m = appXML.match(APP_PAGES_REGEX);
-    if (m) {
-      const pages = parseInt(m[1], 10);
-      if (!Number.isNaN(pages) && pages > 0) return pages;
-    }
-  }
-  const bodyPlain = visibleText(documentXML.slice(0, 12000));
-  const mBody = bodyPlain.match(DE_THI_PAGES_SIMPLE_REGEX);
-  if (mBody) {
-    const pages = parseInt(mBody[1], 10);
-    if (!Number.isNaN(pages) && pages > 0) return pages;
-  }
-  const mFoot = footerXML.match(FLD_SIMPLE_PAGES_REGEX);
-  if (mFoot) {
-    const pages = parseInt(mFoot[1], 10);
-    if (!Number.isNaN(pages) && pages > 0) return pages;
-  }
-  return 4;
+interface RenderedExam {
+  code: number;
+  body: string;
+  pages: number;
 }
 
 interface TemplateExportContext {
@@ -1592,13 +1634,13 @@ interface TemplateExportContext {
   primaryFooter: { id: string; target: string } | null;
   footerTarget: string;
   originalFooter: string;
-  templatePages: number;
   hasOriginalFirstHeader: boolean;
   hasOriginalDefaultHeader: boolean;
   hasOriginalTitlePg: boolean;
   profile: DocxLayoutProfile;
   info: ExamExportInfo;
-  renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>;
+  metricsSection: string;
+  renderedBodies: RenderedExam[];
   summary: DocxExportLayoutSummary;
 }
 
@@ -1644,10 +1686,6 @@ async function prepareTemplateExportContext(
       : null;
   const originalFooter = originalFooterFile ? await originalFooterFile.async("string") : "";
 
-  const appFile = sourceZip.file("docProps/app.xml");
-  const appXML = appFile ? await appFile.async("string") : null;
-  const templatePages = detectDocumentPageCount(appXML, original, originalFooter);
-
   const hasOriginalFirstHeader = /<w:headerReference\b[^>]*w:type="first"/.test(originalSection);
   const hasOriginalDefaultHeader = /<w:headerReference\b[^>]*w:type="default"/.test(originalSection);
   const hasOriginalTitlePg = originalSection.includes("<w:titlePg");
@@ -1660,19 +1698,27 @@ async function prepareTemplateExportContext(
     codes,
     info,
     originalSection,
-    templatePages,
   });
 
-  const sanitizedBodies = selected.renderedBodies.map((item) => ({
-    code: item.code,
-    body: sanitizeDocumentBody(item.body),
-    estimatedPages: item.estimatedPages,
-  }));
+  const metricsSection = adjustedSectionProperties(originalSection, {
+    footerID: primaryFooter?.id ?? "rIdFooterDefault",
+    headerID: null,
+    startsAtOne: true,
+    profile: selected.profile,
+    fitMode: info.pageFitMode,
+  });
+  const stylesXML = (await sourceZip.file("word/styles.xml")?.async("string")) ?? "";
+  const fontHalfPoints = selected.profile.fontSizePt * 2;
+  const renderedBodies = selected.renderedBodies.map((item): RenderedExam => {
+    const body = ensureBodyExamPageCount(sanitizeDocumentBody(item.body), PENDING_PAGE_COUNT, fontHalfPoints);
+    const pages = countExamPages(body, metricsSection, selected.profile, stylesXML);
+    return { code: item.code, body: ensureBodyExamPageCount(body, pages, fontHalfPoints), pages };
+  });
 
   const summary: DocxExportLayoutSummary = {
     layoutMode: info.pageFitMode,
     chosenFontSizePt: selected.profile.fontSizePt,
-    variantEstimatedPages: sanitizedBodies.map((b) => ({ code: b.code, pages: b.estimatedPages })),
+    variantEstimatedPages: renderedBodies.map(({ code, pages }) => ({ code, pages })),
     chosenProfile: selected.profile,
   };
 
@@ -1686,20 +1732,20 @@ async function prepareTemplateExportContext(
     primaryFooter,
     footerTarget,
     originalFooter,
-    templatePages,
     hasOriginalFirstHeader,
     hasOriginalDefaultHeader,
     hasOriginalTitlePg,
     profile: selected.profile,
     info,
-    renderedBodies: sanitizedBodies,
+    metricsSection,
+    renderedBodies,
     summary,
   };
 }
 
 async function buildTemplateDocxBuffer(
   context: TemplateExportContext,
-  renderedBodies: Array<{ code: number; body: string; estimatedPages: number }>
+  renderedBodies: RenderedExam[]
 ): Promise<Uint8Array> {
   const outZip = new JSZip();
   const skipEntries = new Set<string>();
@@ -1726,15 +1772,7 @@ async function buildTemplateDocxBuffer(
   const profile = context.profile;
   const info = context.info;
   const originalSection = context.originalSection;
-  const effectiveSectionForMetrics = adjustedSectionProperties(originalSection, {
-    footerID: context.primaryFooter?.id ?? "rIdFooterDefault",
-    headerID: null,
-    startsAtOne: true,
-    nextPage: false,
-    profile,
-    fitMode: info.pageFitMode,
-  });
-  const footerTabPosition = rightTextMargin(effectiveSectionForMetrics);
+  const footerTabPosition = rightTextMargin(context.metricsSection);
 
   const needBlankFirstHeader =
     !context.hasOriginalFirstHeader &&
@@ -1752,12 +1790,6 @@ async function buildTemplateDocxBuffer(
 
   renderedBodies.forEach((item, index) => {
     const code = item.code;
-    const reportedPages = reportedExamPageCount(
-      context.templatePages,
-      item.estimatedPages,
-      profile,
-      info.pageFitMode
-    );
     const relationshipID = `rId${nextRelNumber++}`;
     const fileName = `footer_mmix_${randomUUID().slice(0, 8)}_${index + 1}.xml`;
     footerEntries.push({ code, relationshipID, fileName });
@@ -1769,10 +1801,10 @@ async function buildTemplateDocxBuffer(
           context.originalFooter,
           code,
           footerTabPosition,
-          reportedPages,
+          item.pages,
           profile.fontSizePt * 2
         ),
-        reportedPages,
+        item.pages,
         false,
         false
       ),
@@ -1794,6 +1826,35 @@ async function buildTemplateDocxBuffer(
       );
     }
   });
+
+  // In two-sided printing an exam with an odd number of pages would have the
+  // next code on the back of its last sheet, so a blank page goes in between.
+  const blankPageAfter = renderedBodies.map(
+    (item, index) => index < renderedBodies.length - 1 && item.pages % 2 === 1
+  );
+  const blankPageCount = blankPageAfter.filter(Boolean).length;
+
+  let blankPageRefs = "";
+  let blankPageOverrides = "";
+  if (blankPageCount > 0) {
+    const kinds = [
+      { kind: "header", root: "hdr" },
+      { kind: "footer", root: "ftr" },
+    ];
+    for (const { kind, root } of kinds) {
+      const relationshipID = `rId${nextRelNumber++}`;
+      const fileName = `${kind}_mmix_${randomUUID().slice(0, 8)}_blank.xml`;
+      additionalRelationships += `<Relationship Id="${relationshipID}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${kind}" Target="${fileName}"/>`;
+      blankPageOverrides += `<Override PartName="/word/${fileName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`;
+      for (const type of ["even", "default", "first"]) {
+        blankPageRefs += `<w:${kind}Reference w:type="${type}" r:id="${relationshipID}"/>`;
+      }
+      outZip.file(
+        `word/${fileName}`,
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:${root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:${root}>`
+      );
+    }
+  }
 
   let updatedRelationships = context.relationshipsXML.replace(
     "</Relationships>",
@@ -1828,7 +1889,7 @@ async function buildTemplateDocxBuffer(
           `<Override PartName="/word/${escapeXml(h.fileName)}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`
       )
       .join("");
-    ctXML = ctXML.replace("</Types>", `${footerOverrides}${headerOverrides}</Types>`);
+    ctXML = ctXML.replace("</Types>", `${footerOverrides}${headerOverrides}${blankPageOverrides}</Types>`);
     outZip.file("[Content_Types].xml", ctXML);
   }
 
@@ -1839,7 +1900,6 @@ async function buildTemplateDocxBuffer(
   }
 
   const combinedChunks: string[] = [];
-  const reportedPerVariant: number[] = [];
   renderedBodies.forEach((item, index) => {
     if (index > 0) {
       const prevFooter = footerEntries[index - 1];
@@ -1853,15 +1913,11 @@ async function buildTemplateDocxBuffer(
           info.pageFitMode
         )
       );
+      if (blankPageAfter[index - 1]) {
+        combinedChunks.push(blankPageSection(context.metricsSection, blankPageRefs));
+      }
     }
-    const reportedPages = reportedExamPageCount(
-      context.templatePages,
-      item.estimatedPages,
-      profile,
-      info.pageFitMode
-    );
-    reportedPerVariant.push(reportedPages);
-    combinedChunks.push(ensureBodyExamPageCount(item.body, reportedPages, profile.fontSizePt * 2));
+    combinedChunks.push(item.body);
   });
 
   const lastFooter =
@@ -1873,7 +1929,7 @@ async function buildTemplateDocxBuffer(
     footerID: lastFooter,
     headerID: lastHeader,
     startsAtOne: true,
-    nextPage: renderedBodies.length > 1,
+    breakType: renderedBodies.length > 1 ? "oddPage" : null,
     profile,
     fitMode: info.pageFitMode,
   });
@@ -1885,10 +1941,7 @@ async function buildTemplateDocxBuffer(
 
   const appFile = context.sourceZip.file("docProps/app.xml");
   if (appFile) {
-    const totalPages = Math.max(
-      1,
-      reportedPerVariant.reduce((a, b) => a + b, 0)
-    );
+    const totalPages = renderedBodies.reduce((sum, item) => sum + item.pages, blankPageCount);
     const updatedApp = (await appFile.async("string")).replace(
       /<Pages>\d+<\/Pages>/,
       () => `<Pages>${totalPages}</Pages>`
@@ -1933,7 +1986,7 @@ function plainVariantBodyXML(
   paragraphs.push(p(`Năm học: ${info.academicYear}`, { before: 0, after: 0 }));
   const classText = info.grade ? `    Lớp: ${info.grade}` : "";
   paragraphs.push(
-    p(`Môn: ${info.subject}${classText}    Thời gian làm bài: ${info.durationMinutes} phút`, {
+    p(`Môn: ${printedSubject(info.subject)}${classText}    Thời gian làm bài: ${info.durationMinutes} phút`, {
       before: 0,
       after: 0,
     })
@@ -1996,21 +2049,15 @@ function plainVariantBodyXML(
 function selectUniformPlainProfile(
   variants: MixedVariant[],
   info: ExamExportInfo
-): { profile: DocxLayoutProfile; counts: Array<{ code: number; pages: number }> } {
+): DocxLayoutProfile {
   const candidates =
     info.pageFitMode === "preserveTemplate" ? [PRESERVE_TEMPLATE_PROFILE] : A4_FOUR_PAGE_CANDIDATES;
-  let fallback: { profile: DocxLayoutProfile; counts: Array<{ code: number; pages: number }> } | null =
-    null;
-  for (const candidate of candidates) {
-    const sectionXML = defaultA4SectionXML(candidate);
-    const counts = variants.map((v) => ({
-      code: v.code,
-      pages: estimateA4PageCount(plainVariantBodyXML(v, info, candidate), sectionXML, candidate),
-    }));
-    fallback = { profile: candidate, counts };
-    if (counts.every((c) => c.pages <= 4)) return fallback;
-  }
-  return fallback ?? { profile: COMPACT_12PT, counts: [] };
+  const fits = (candidate: DocxLayoutProfile) =>
+    variants.every((v) => {
+      const body = plainVariantBodyXML(v, info, candidate);
+      return estimateA4PageCount(body, defaultA4SectionXML(candidate), candidate) <= 4;
+    });
+  return candidates.find(fits) ?? candidates[candidates.length - 1];
 }
 
 async function buildPlainDocxBuffer(
@@ -2019,11 +2066,15 @@ async function buildPlainDocxBuffer(
   profile: DocxLayoutProfile
 ): Promise<Uint8Array> {
   const a4SectPrBody = `<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="${profile.marginTopTwips}" w:right="${profile.marginRightTwips}" w:bottom="${profile.marginBottomTwips}" w:left="${profile.marginLeftTwips}" w:header="${profile.headerTwips}" w:footer="${profile.footerTwips}" w:gutter="0"/><w:pgNumType w:fmt="decimal" w:start="1"/>`;
-  const breakSection = `<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/>${a4SectPrBody}</w:sectPr></w:pPr></w:p>`;
-  const chunks = variants.map(
-    (v, idx) => (idx > 0 ? breakSection : "") + plainVariantBodyXML(v, info, profile)
-  );
-  const finalType = variants.length > 1 ? '<w:type w:val="nextPage"/>' : "";
+  const breakSection = sectionEndParagraph(`<w:sectPr><w:type w:val="oddPage"/>${a4SectPrBody}</w:sectPr>`);
+  const blankPage = blankPageSection(a4SectPrBody);
+  const chunks = variants.map((v, idx) => {
+    const exam = plainVariantBodyXML(v, info, profile);
+    if (idx === variants.length - 1) return exam;
+    const isOdd = countExamPages(exam, a4SectPrBody, profile) % 2 === 1;
+    return exam + breakSection + (isOdd ? blankPage : "");
+  });
+  const finalType = variants.length > 1 ? '<w:type w:val="oddPage"/>' : "";
   const docXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${chunks.join("")}<w:sectPr>${finalType}${a4SectPrBody}</w:sectPr></w:body></w:document>`;
 
   const zip = new JSZip();
@@ -2080,19 +2131,22 @@ export async function buildExportPackage(opts: {
       packageZip.file(`Mã đề ${codeStr}.docx`, singleBuf);
     }
   } else {
-    const selection = selectUniformPlainProfile(variants, info);
+    const profile = selectUniformPlainProfile(variants, info);
     combinedSummary = {
       layoutMode: info.pageFitMode,
-      chosenFontSizePt: selection.profile.fontSizePt,
-      variantEstimatedPages: selection.counts,
-      chosenProfile: selection.profile,
+      chosenFontSizePt: profile.fontSizePt,
+      variantEstimatedPages: variants.map((v) => ({
+        code: v.code,
+        pages: countExamPages(plainVariantBodyXML(v, info, profile), defaultA4SectionXML(profile), profile),
+      })),
+      chosenProfile: profile,
     };
-    const combinedBuf = await buildPlainDocxBuffer(variants, info, selection.profile);
+    const combinedBuf = await buildPlainDocxBuffer(variants, info, profile);
     packageZip.file("Đề gộp tất cả các mã đề.docx", combinedBuf);
 
     for (const variant of variants) {
       const codeStr = variant.code < 1000 ? String(variant.code).padStart(3, "0") : String(variant.code);
-      const singleBuf = await buildPlainDocxBuffer([variant], info, selection.profile);
+      const singleBuf = await buildPlainDocxBuffer([variant], info, profile);
       packageZip.file(`Mã đề ${codeStr}.docx`, singleBuf);
     }
   }
