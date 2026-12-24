@@ -1292,13 +1292,31 @@ function wordsOf(text: string): Set<string> {
   return new Set(plain.match(/[\p{L}\p{N}]+/gu) ?? []);
 }
 
+const MATH_BOUNDARY_REGEX = /<m:oMath(?=[\s>])[^>]*>|<\/?m:(?:num|den|sub|sup)(?=[\s>])[^>]*>/g;
+const QUESTION_LABEL_REGEX = /^\s*(?:Câu|Question|Bài)\s*\d+/i;
+
+/**
+ * The wording of a question in the source file, as the import reads it: the parts
+ * of a formula are words of their own (V1 and V2, not V1V2), and the question
+ * number and the answer line, which an imported stem does not have, are left out.
+ */
+function templateWording(question: TemplateQuestion): string {
+  const texts = question.blocks.map((block) => visibleText(block.replace(MATH_BOUNDARY_REGEX, "<m:t> </m:t>")));
+  // Only a short answer question has its answer on a line; "A. ..." is an option.
+  const isShortAnswer = !texts.slice(1).some((text) => isOptionOrAssertionText(text, true));
+  return texts
+    .filter((text, index) => index === 0 || !isShortAnswer || !isAnswerKeyText(text))
+    .map((text, index) => (index === 0 ? text.replace(QUESTION_LABEL_REGEX, "") : text))
+    .join(" ");
+}
+
 const templateWords = new WeakMap<TemplateQuestion, Set<string>>();
 
 /** How much of their wording two questions share, from 0 to 1. */
 function likeness(question: TemplateQuestion, words: Set<string>): number {
   let own = templateWords.get(question);
   if (!own) {
-    own = wordsOf(question.blocks.map((block) => visibleText(block)).join(" "));
+    own = wordsOf(templateWording(question));
     templateWords.set(question, own);
   }
   if (own.size === 0 || words.size === 0) return 0;

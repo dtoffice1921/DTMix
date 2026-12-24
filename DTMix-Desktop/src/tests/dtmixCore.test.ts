@@ -1019,6 +1019,46 @@ test("Each question is printed with its own answer even when import and template
   }
 });
 
+test("Questions that differ in little more than a formula are each printed once, with their own answer", async () => {
+  const fraction = (num: string, den: string) =>
+    `<m:oMath><m:f><m:num><m:r><m:t>${num}</m:t></m:r></m:num><m:den><m:r><m:t>${den}</m:t></m:r></m:den></m:f></m:oMath>`;
+  const gas = (formula: string) =>
+    r("Một lượng khí lí tưởng ở nhiệt độ 27 °C có áp suất 2 atm. Biết ") + formula + r(", tính thể tích khí theo lít.");
+  const numbered = (i: number, formula = "") =>
+    r(`Tính đại lượng thứ ${i} khi áp suất ${i + 2} atm`) + formula + r(". Làm tròn đến hàng đơn vị.");
+  const exams: string[][] = [
+    // Same words, another fraction.
+    [gas(fraction("V1", "V2")), gas(fraction("p1", "p2"))],
+    // The same fraction upside down: only the place in the part tells them apart.
+    [gas(fraction("V1", "V2")), gas(fraction("V2", "V1"))],
+    // The numbers of one question are those of its neighbour's label and answer.
+    [0, 1, 2, 3, 4, 5].map((i) => numbered(i, i === 2 ? fraction("a", "b") : "")),
+  ];
+  const answers = ["0,5", "2", "4", "3", "198", "517"];
+  const plain = (xml: string) => visibleText(xml).replace(/\s+/g, "");
+
+  for (const stems of exams) {
+    const body = [
+      p(r("PHẦN III. Câu trắc nghiệm trả lời ngắn.")),
+      ...stems.flatMap((stem, i) => [p(r(`Câu ${i + 1}. `) + stem), p(r(`Đáp án: ${answers[i]}`))]),
+    ];
+    const source = await buildDocxBufferFromBodyXML(body.join(""));
+    const { drafts } = await parseDocxBuffer(source, "De.docx");
+    assert.equal(drafts.length, stems.length);
+    const variants = makeVariants(drafts, 101, 3, true, { "Phần III": 1 });
+    const { zip } = await buildExportPackage({ variants, sourceBytes: source, info: defaultExamInfo() });
+    const exported = await JSZip.loadAsync(zip);
+    for (const variant of variants) {
+      const docx = await JSZip.loadAsync(await exported.file(`Mã đề ${variant.code}.docx`)!.async("uint8array"));
+      const text = plain(await docx.file("word/document.xml")!.async("string"));
+      for (const question of variant.questions) {
+        const stem = plain(stems[answers.indexOf(question.answerText)]);
+        assert.ok(text.includes(`Câu${question.number}.${stem}`), `code ${variant.code}, question ${question.number}`);
+      }
+    }
+  }
+});
+
 test("An option is read and printed whole however it is laid out", async () => {
   const mark = (text: string, right: boolean) => r(text, { underline: right });
   const cell = (...paragraphs: string[]) =>
